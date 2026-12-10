@@ -8,11 +8,13 @@ import { applyEdits } from "../lib/edits.ts";
 import { OPS, OP_LABEL, type Op } from "../lib/whatif.ts";
 import { EVIDENCE, PATTERNS, REFS, patternStats, watchUrl } from "../lib/library.ts";
 import { STRONG, WEAK, LANG } from "../lib/samples.ts";
+import type { VideoMeta } from "../lib/youtube.ts";
+import { SEEDS, SEGMENTS, TRIGGERS, GUARDRAILS, scoreFit, type Candidate, type Person } from "../lib/gtm.ts";
 import { parseRetentionCsv, validate, SYNTHETIC_FIXTURE_CSV, type Prediction, type ValidationReport } from "../lib/validate.ts";
 
-const TABS = ["Script Analyzer", "Rewrite Studio", "Opening A/B", "Series", "Validate", "Reference Library", "Pattern Explorer", "Integrations"] as const;
+const TABS = ["Script Analyzer", "Rewrite Studio", "Opening A/B", "Series", "Validate", "Reference Library", "Pattern Explorer", "Market Intelligence", "Integrations"] as const;
 type Tab = (typeof TABS)[number];
-const ICONS: Record<string, string> = { "Script Analyzer": "📝", "Rewrite Studio": "✏️", "Opening A/B": "🎬", Series: "📺", Validate: "📏", "Reference Library": "📼", "Pattern Explorer": "🧭", Integrations: "🔌" };
+const ICONS: Record<string, string> = { "Script Analyzer": "📝", "Rewrite Studio": "✏️", "Opening A/B": "🎬", Series: "📺", Validate: "📏", "Reference Library": "📼", "Pattern Explorer": "🧭", "Market Intelligence": "🎯", Integrations: "🔌" };
 const col = (v: number) => `hsl(${15 + (v / 100) * 155} 62% ${52 - Math.abs(v - 50) * 0.1}%)`; // low = warm, high = teal
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 type Sem = { status: string; model?: string; error?: string };
@@ -118,9 +120,19 @@ export default function Page() {
   const [snaps, setSnaps] = useState<(Prediction & { title: string })[]>([]);
   const [snapIdx, setSnapIdx] = useState(0);
   const [csv, setCsv] = useState("");
+  const [userRefs, setUserRefs] = useState<VideoMeta[]>([]);
+  const [fresh, setFresh] = useState<Record<string, VideoMeta>>({});
+  const [urlText, setUrlText] = useState("");
+  const [ytNote, setYtNote] = useState("");
+  const [domains, setDomains] = useState<Record<string, string>>({});
+  const [contacts, setContacts] = useState<Record<string, Person[]>>({});
+  const [found, setFound] = useState<Record<string, Candidate[]>>({});
+  const [query, setQuery] = useState("English vertical micro drama production studio");
+  const [disc, setDisc] = useState<Candidate[]>();
   const [vrep, setVrep] = useState<{ r: ValidationReport; warnings: string[]; synthetic: boolean }>();
 
   useEffect(() => { const f = () => { const d = new Date(); setClock([d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" }), d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })]); }; f(); const t = setInterval(f, 30000); return () => clearInterval(t); }, []);
+  useEffect(() => { try { setUserRefs(JSON.parse(localStorage.getItem("swipe-userrefs") || "[]")); setFresh(JSON.parse(localStorage.getItem("swipe-fresh") || "{}")); } catch { /* ignore corrupt storage */ } }, []);
   useEffect(() => { try { setSnaps(JSON.parse(localStorage.getItem("swipe-snapshots") || "[]")); } catch { /* ignore corrupt storage */ } }, []);
 
   const run = async <T,>(f: () => Promise<T>) => { setBusy(true); setErr(""); try { return await f(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
@@ -140,6 +152,17 @@ export default function Page() {
   const accept = () => { setScript(chosenScript); setA(undefined); setRw(undefined); setEdited(undefined); setTab("Script Analyzer"); };
   const loadTab = (t: Tab) => { setTab(t); setErr(""); if (t === "Integrations" && !health) call<typeof health>("/api/health").then(setHealth).catch((e) => setErr(e.message)); };
   const save = () => { if (!a) return; const p = { rubricVersion: a.rubricVersion, totalSec: a.totalSec, survival: a.survival, dropoffs: a.dropoffs.map((d) => ({ start: d.start, end: d.end })), createdAt: new Date().toISOString(), title: script.slice(0, 40).replace(/\n/g, " ") }; const n = [...snaps, p].slice(-10); setSnaps(n); setSnapIdx(n.length - 1); localStorage.setItem("swipe-snapshots", JSON.stringify(n)); };
+  const saveRefs = (u: VideoMeta[], f: Record<string, VideoMeta>) => { setUserRefs(u); setFresh(f); localStorage.setItem("swipe-userrefs", JSON.stringify(u)); localStorage.setItem("swipe-fresh", JSON.stringify(f)); };
+  const yt = (inputs: string[], mode: "add" | "refresh") => run(async () => {
+    const r = await call<{ items: VideoMeta[]; missing: string[]; invalid: string[] }>("/api/youtube", { inputs });
+    const builtIn = new Set(REFS.map((x) => x.videoId)), f = { ...fresh }; let u = [...userRefs];
+    for (const m of r.items) { if (builtIn.has(m.id)) f[m.id] = m; else u = [...u.filter((x) => x.id !== m.id), m]; }
+    saveRefs(u, f);
+    setYtNote(`${mode === "add" ? "Added or updated" : "Refreshed"} ${r.items.length} video(s)${r.missing.length ? "; not found or private: " + r.missing.join(", ") : ""}${r.invalid.length ? "; not a YouTube link: " + r.invalid.join(", ") : ""}.`);
+    if (mode === "add") setUrlText("");
+  });
+  const gtmSearch = (q: string, into: (c: Candidate[]) => void) => run(async () => into((await call<{ results: Candidate[] }>("/api/gtm/search", { query: q })).results));
+  const findPeople = (d: string) => run(async () => { const r = await call<{ people: Person[] }>("/api/gtm/contacts", { domain: d }); setContacts((c) => ({ ...c, [d]: r.people })); });
   const doValidate = (text: string, synthetic: boolean) => { try { setErr(""); const p = parseRetentionCsv(text); const s = snaps[snapIdx]; if (!s) throw new Error("Save a prediction snapshot first (Script Analyzer > Save prediction)."); setVrep({ r: validate(s, p.points), warnings: p.warnings, synthetic }); } catch (e) { setVrep(undefined); setErr((e as Error).message); } };
 
   return <>
@@ -239,9 +262,16 @@ export default function Page() {
 
       {tab === "Reference Library" && <>
         <h1>Reference Library</h1>
-        <div className="note">Draft v0.1 from the supplied file: 9 English-language scripted school dramas (target 10-12; no Indian-language or true micro-drama references yet). Only L1-L5 have a confirmed Most Replayed graph; only L4 and L5 are fully tagged. Views and comments read from YouTube on 10 Dec 2026. Evidence types kept apart: <b>replay proxy</b> (hand-read graph), <b>public engagement</b> (views, comments), <b>human annotation</b> (peak/sag tags). No actual audience retention and no AI-derived annotations are stored here. Add references by editing <code>lib/library.ts</code>.</div>
+        <div className="note">Draft v0.1 from the supplied file: 9 English-language scripted school dramas (target 10-12; no Indian-language or true micro-drama references yet). Only L1-L5 have a confirmed Most Replayed graph; only L4 and L5 are fully tagged. Evidence types kept apart: <b>replay proxy</b> (hand-read graph), <b>public engagement</b> (views, comments, from the YouTube Data API), <b>human annotation</b> (peak/sag tags). No actual audience retention and no AI-derived annotations are stored. Pattern evidence is edited in <code>lib/library.ts</code>.</div>
+        <div className="card"><h3>Add by URL or refresh metadata</h3>
+          <textarea style={{ minHeight: 70 }} value={urlText} onChange={(e) => setUrlText(e.target.value)} placeholder="Paste YouTube links or video IDs, one per line" aria-label="YouTube links" />
+          <div className="row"><button className="btn" disabled={busy || !urlText.trim()} onClick={() => yt(urlText.split(/[\s,]+/).filter(Boolean), "add")}>Add by URL</button>
+            <button className="btn sec" disabled={busy} onClick={() => yt([...REFS.map((r) => r.videoId), ...userRefs.map((r) => r.id)], "refresh")}>Refresh metadata for all</button></div>
+          <small>Official YouTube Data API, public video-level fields only (title, channel, length, views, comment count, language). No comments, no commenter data. Added references are saved in this browser and have <b>no pattern annotations</b>, so they are never cited as evidence until someone records peaks and sags for them.{ytNote ? " " + ytNote : ""}</small></div>
         <table><thead><tr><th>ID</th><th>Video</th><th>Views</th><th>Comments</th><th>Length</th><th>Graph</th><th>Tagged</th></tr></thead><tbody>
-          {REFS.map((r) => <tr key={r.id}><td>{r.id}</td><td><a href={watchUrl(r.id)} target="_blank" rel="noreferrer">{r.title}</a><br /><small>{r.channel}</small></td><td>{r.views}</td><td>{r.comments}</td><td>{r.length}</td><td>{r.graphChecked ? "checked" : "not checked"}</td><td>{r.tagged}</td></tr>)}</tbody></table>
+          {REFS.map((r) => { const f = fresh[r.videoId]; return <tr key={r.id}><td>{r.id}</td><td><a href={watchUrl(r.id)} target="_blank" rel="noreferrer">{f?.title ?? r.title}</a><br /><small>{f?.channel ?? r.channel}{f ? " · refreshed " + f.retrievedAt.slice(0, 10) : " · from file, 10 Dec 2026"}</small></td><td>{f ? f.views.toLocaleString() : r.views}</td><td>{f ? (f.comments ?? "off").toLocaleString() : r.comments}</td><td>{f?.duration ?? r.length}</td><td>{r.graphChecked ? "checked" : "not checked"}</td><td>{r.tagged}</td></tr>; })}</tbody></table>
+        {userRefs.length > 0 && <><h2>Added references (metadata only)</h2><table><thead><tr><th>Video</th><th>Views</th><th>Comments</th><th>Length</th><th>Language</th><th></th></tr></thead><tbody>
+          {userRefs.map((m) => <tr key={m.id}><td><a href={"https://www.youtube.com/watch?v=" + m.id} target="_blank" rel="noreferrer">{m.title}</a><br /><small>{m.channel} · retrieved {m.retrievedAt.slice(0, 10)}</small>{m.shortForm && <><br /><small className="down">Under 60 s: Most Replayed is not shown on Shorts.</small></>}</td><td>{m.views.toLocaleString()}</td><td>{m.comments === null ? "off" : m.comments.toLocaleString()}</td><td>{m.duration}</td><td>{m.language ?? "not set"}</td><td><button className="btn sec" onClick={() => saveRefs(userRefs.filter((x) => x.id !== m.id), fresh)}>Remove</button></td></tr>)}</tbody></table></>}
       </>}
 
       {tab === "Pattern Explorer" && <>
@@ -251,10 +281,38 @@ export default function Page() {
           <table><tbody>{EVIDENCE.filter((e) => e.pattern === p.id).map((e, i) => <tr key={i}><td><a href={watchUrl(e.ref)} target="_blank" rel="noreferrer">{e.ref}</a></td><td>{e.tag} ({e.kind})</td><td>{e.status}</td><td>{e.note}</td></tr>)}</tbody></table></div>; })}
       </>}
 
+      {tab === "Market Intelligence" && <>
+        <h1>Market Intelligence</h1>
+        <div className="note"><b>Research leads, not verified prospects.</b> Named leads come from press coverage summarised in the ICP file. Search results are scored by a simple keyword checklist and need a human check. Unknown facts are never assumed. Contacts are fetched on demand from Hunter (one credit each), shown here only, not stored, and <b>nothing is sent to anyone</b>. {GUARDRAILS}</div>
+        <h2>Who to reach, and why</h2>
+        <div className="card"><table><thead><tr><th>Segment</th><th>Priority</th><th>Why they care</th><th>Roles to target</th><th>Outreach angle</th></tr></thead><tbody>{SEGMENTS.map((g) => <tr key={g.segment}><td><b>{g.segment}</b></td><td>{g.priority}</td><td>{g.why}</td><td>{g.roles}</td><td>{g.angle}</td></tr>)}</tbody></table>
+          <p><b>Triggers to look for:</b> {TRIGGERS.join("; ")}.</p></div>
+        <h2>Research leads from the ICP</h2>
+        {SEEDS.map((l) => { const f = scoreFit(l.fit), d = domains[l.name] ?? "", ppl = contacts[d]; return <div className="card" key={l.name}>
+          <h3>{l.name} <span className="tag">{l.kind}</span><span className="tag medium">checklist fit {f.score}/100</span></h3>
+          <p style={{ margin: "2px 0" }}><small>Reported: {l.reported}</small></p>
+          <p style={{ margin: "2px 0" }}><small>{f.reasons.join(" · ") || "No confirmed fit facts."} <b>Unknown:</b> {f.unknown.join(", ") || "none"}.</small></p>
+          <div className="row"><button className="btn sec" disabled={busy} onClick={() => gtmSearch(l.name + " official website", (c) => setFound((x) => ({ ...x, [l.name]: c.slice(0, 4) })))}>Find website</button>
+            <input value={d} placeholder="domain, e.g. example.com" onChange={(e) => setDomains((x) => ({ ...x, [l.name]: e.target.value.trim().toLowerCase() }))} style={{ font: "inherit", padding: 5, border: "1px solid #000", borderRadius: 4 }} aria-label={"Domain for " + l.name} />
+            <button className="btn" disabled={busy || !d} onClick={() => findPeople(d)}>Find contacts</button></div>
+          {found[l.name] && <div className="row">{found[l.name].map((c) => <button key={c.url} className="btn sec" title={c.url} onClick={() => setDomains((x) => ({ ...x, [l.name]: c.host }))}>{c.host}</button>)}<small>Pick the right site; verify it before use.</small></div>}
+          {ppl && (ppl.length ? <table><tbody>{ppl.map((p) => <tr key={p.email}><td>{p.name}</td><td>{p.position}</td><td>{p.email}</td><td>{p.confidence}% match</td></tr>)}</tbody></table> : <p><small>No matching senior-role contacts found at {d}.</small></p>)}
+        </div>; })}
+        <h2>Discover more</h2>
+        <div className="row"><input value={query} onChange={(e) => setQuery(e.target.value)} style={{ font: "inherit", padding: 6, border: "1px solid #000", borderRadius: 4, minWidth: 280 }} aria-label="Search" />
+          <button className="btn" disabled={busy || query.trim().length < 3} onClick={() => gtmSearch(query, setDisc)}>Search the web</button></div>
+        <div className="row">{["vertical drama studio writers room hiring", "microdrama studio Los Angeles series slate", "vertical series production company New York"].map((q) => <button key={q} className="btn sec" onClick={() => { setQuery(q); gtmSearch(q, setDisc); }}>{q}</button>)}</div>
+        {disc && (disc.length ? disc.map((c) => <div className="card" key={c.url}><h3><a href={c.url} target="_blank" rel="noreferrer">{c.name}</a> <span className="tag">{c.kind}</span><span className="tag medium">heuristic fit {c.score}/100</span></h3>
+          <p style={{ margin: "2px 0" }}><small>{c.snippet}</small></p><p style={{ margin: "2px 0" }}><small>{c.reasons.join(" · ") || "No fit signals found in the snippet."} <b>Unknown:</b> {c.unknown.join(", ")}.</small></p>
+          {c.kind === "company?" && <div className="row"><input value={domains[c.host] ?? c.host} onChange={(e) => setDomains((x) => ({ ...x, [c.host]: e.target.value.trim().toLowerCase() }))} style={{ font: "inherit", padding: 5, border: "1px solid #000", borderRadius: 4 }} aria-label={"Domain for " + c.host} /><button className="btn" disabled={busy} onClick={() => findPeople(domains[c.host] ?? c.host)}>Find contacts</button></div>}
+          {contacts[domains[c.host] ?? c.host] && (contacts[domains[c.host] ?? c.host].length ? <table><tbody>{contacts[domains[c.host] ?? c.host].map((p) => <tr key={p.email}><td>{p.name}</td><td>{p.position}</td><td>{p.email}</td><td>{p.confidence}% match</td></tr>)}</tbody></table> : <p><small>No matching senior-role contacts found.</small></p>)}
+        </div>) : <p>No results.</p>)}
+      </>}
+
       {tab === "Integrations" && <>
         <h1>Integrations</h1><p className="lead">Core scoring needs none of these. Status comes from a minimal live request where one is implemented.</p>
         {!health ? <p>Checking…</p> : <table><thead><tr><th>Integration</th><th>Status</th><th>Detail</th></tr></thead><tbody>{health.map((h) => <tr key={h.name}><td>{h.name}</td><td>{h.status}</td><td>{h.detail}</td></tr>)}</tbody></table>}
-        <div className="note">Not built: Video Intelligence (FFmpeg, PySceneDetect, OpenCV, MediaPipe), YouTube Analytics OAuth, automated YouTube ingestion, persistent project history, and Market Intelligence. See the README.</div>
+        <div className="note">Not built: Video Intelligence (FFmpeg, PySceneDetect, OpenCV, MediaPipe), YouTube Analytics OAuth, and persistent project history. YouTube Data API (metadata refresh and add-by-URL), LangSearch and Hunter (Market Intelligence) are wired. See the README.</div>
       </>}
     </main>
   </>;

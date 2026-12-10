@@ -13,10 +13,12 @@ export async function GET() {
     ["Gemini", "GEMINI_API_KEY", "AI rewrites", () => probe("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", { "x-goog-api-key": e.GEMINI_API_KEY! })],
     ["Anthropic", "ANTHROPIC_API_KEY", "AI rewrites (fallback)"],
     ["OpenRouter", "OPENROUTER_API_KEY", "AI rewrites (fallback)"],
-    ["YouTube Data API", "YOUTUBE_API_KEY", "Not wired in this build", () => probe(`https://www.googleapis.com/youtube/v3/videos?part=id&id=zyNUr4LWfoc&key=${e.YOUTUBE_API_KEY}`)],
+    ["YouTube Data API", "YOUTUBE_API_KEY", "Reference metadata refresh and add-by-URL", () => probe(`https://www.googleapis.com/youtube/v3/videos?part=id&id=zyNUr4LWfoc&key=${e.YOUTUBE_API_KEY}`)],
     ["YouTube Analytics (OAuth)", "YOUTUBE_ANALYTICS_CLIENT_ID", "Not built"],
     ["Neon Postgres", "DATABASE_URL", "Not used: scripts are not stored"],
-    ["LangSearch / Firecrawl / Apify / Hunter / Apollo", "FIRECRAWL_API_KEY", "Market Intelligence: not built"],
+    ["LangSearch", "LANGSEARCH_API_KEY", "Market Intelligence: company discovery"],
+    ["Hunter", "HUNTER_API_KEY", "Market Intelligence: contact lookup (on demand)"],
+    ["Firecrawl / Apify / Apollo", "FIRECRAWL_API_KEY", "Not used in this build"],
   ];
   const out: S[] = await Promise.all(rows.map(async ([name, key, use, p]) => {
     if (!e[key]) return { name, status: "unconfigured" as const, detail: `${use}. Set ${key}.` };
