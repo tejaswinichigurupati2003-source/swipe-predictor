@@ -14,7 +14,7 @@ const col = (v: number) => `hsl(${15 + (v / 100) * 155} 62% ${52 - Math.abs(v - 
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
 async function call<T>(url: string, body?: unknown): Promise<T> {
-  const r = await fetch(url, body ? { method: "POST", body: JSON.stringify(body) } : undefined);
+  const r = await fetch(url, body ? { method: "POST", body: JSON.stringify(body) } : undefined).catch(() => { throw new Error("Cannot reach the server. Is `npm run dev` (or `npm start`) still running, and are you on its URL?"); });
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || "Request failed");
   return j;
