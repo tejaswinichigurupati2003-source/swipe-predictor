@@ -1,17 +1,22 @@
 "use client";
 import { useEffect, useState } from "react";
-import { Area, AreaChart, CartesianGrid, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Area, AreaChart, CartesianGrid, Legend, Line, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Analysis, DropOff } from "../lib/score.ts";
 import type { RewriteResult } from "../lib/rewrite.ts";
 import { DISCLAIMER } from "../lib/score.ts";
-import { EVIDENCE, PATTERNS, REFS, watchUrl } from "../lib/library.ts";
-import { STRONG, WEAK } from "../lib/samples.ts";
+import { applyEdits } from "../lib/edits.ts";
+import { OPS, OP_LABEL, type Op } from "../lib/whatif.ts";
+import { EVIDENCE, PATTERNS, REFS, patternStats, watchUrl } from "../lib/library.ts";
+import { STRONG, WEAK, LANG } from "../lib/samples.ts";
+import { parseRetentionCsv, validate, SYNTHETIC_FIXTURE_CSV, type Prediction, type ValidationReport } from "../lib/validate.ts";
 
-const TABS = ["Script Analyzer", "Rewrite Studio", "Opening A/B", "Reference Library", "Pattern Explorer", "Integrations"] as const;
+const TABS = ["Script Analyzer", "Rewrite Studio", "Opening A/B", "Series", "Validate", "Reference Library", "Pattern Explorer", "Integrations"] as const;
 type Tab = (typeof TABS)[number];
-const ICONS: Record<string, string> = { "Script Analyzer": "📝", "Rewrite Studio": "✏️", "Opening A/B": "🎬", "Reference Library": "📼", "Pattern Explorer": "🧭", Integrations: "🔌" };
+const ICONS: Record<string, string> = { "Script Analyzer": "📝", "Rewrite Studio": "✏️", "Opening A/B": "🎬", Series: "📺", Validate: "📏", "Reference Library": "📼", "Pattern Explorer": "🧭", Integrations: "🔌" };
 const col = (v: number) => `hsl(${15 + (v / 100) * 155} 62% ${52 - Math.abs(v - 50) * 0.1}%)`; // low = warm, high = teal
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+type Sem = { status: string; model?: string; error?: string };
+type A = Analysis & { semantic?: Sem };
 
 async function call<T>(url: string, body?: unknown): Promise<T> {
   const r = await fetch(url, body ? { method: "POST", body: JSON.stringify(body) } : undefined).catch(() => { throw new Error("Cannot reach the server. Is `npm run dev` (or `npm start`) still running, and are you on its URL?"); });
@@ -20,7 +25,7 @@ async function call<T>(url: string, body?: unknown): Promise<T> {
   return j;
 }
 
-function Disclaimer() { return <div className="note"><b>Predicted, not measured.</b> {DISCLAIMER}</div>; }
+function Disclaimer() { return <div className="note"><b>Predicted, not measured.</b> {DISCLAIMER} Survival and swipe-risk figures are modeled from those estimates with fixed, uncalibrated parameters.</div>; }
 
 function Strip({ a, onPick }: { a: Analysis; onPick?: (s: number) => void }) {
   return <div className="strip" role="img" aria-label="Predicted attention per second, warm is low, teal is high">
@@ -28,22 +33,32 @@ function Strip({ a, onPick }: { a: Analysis; onPick?: (s: number) => void }) {
   </div>;
 }
 
-function Chart({ a }: { a: Analysis }) {
-  const data = a.heat.map((v, s) => ({ s, v }));
-  return <div style={{ height: 200 }}><ResponsiveContainer>
-    <AreaChart data={data}><CartesianGrid stroke="#e4e1d9" vertical={false} />
+function Chart({ a, onPick }: { a: Analysis; onPick?: (s: number) => void }) {
+  const data = a.heat.map((v, s) => ({ s, v, surv: a.survival[s], risk: a.swipeRisk[s] }));
+  return <div style={{ height: 230 }}><ResponsiveContainer>
+    <AreaChart data={data} onClick={(e) => { const l = (e as { activeLabel?: number | string } | null)?.activeLabel; if (l !== undefined) onPick?.(Number(l)); }}>
+      <CartesianGrid stroke="#0002" vertical={false} />
       <XAxis dataKey="s" tickFormatter={mmss} /><YAxis domain={[0, 100]} width={30} />
-      <Tooltip formatter={(v) => [`${v}/100 (predicted)`, "Attention"]} labelFormatter={(s) => `${mmss(Number(s))} (estimated time)`} />
-      {a.dropoffs.map((d, i) => <ReferenceArea key={i} x1={Math.floor(d.start)} x2={Math.ceil(d.end)} fill="#b4440c" fillOpacity={0.15} />)}
+      <Tooltip formatter={(v, n) => [n === "risk" ? `${v}% per second` : `${v}/100`, n === "v" ? "Local attention (predicted)" : n === "surv" ? "Modeled survival (uncalibrated)" : "Swipe hazard (modeled)"]} labelFormatter={(s) => `${mmss(Number(s))} (estimated time)`} />
+      <Legend formatter={(n) => (n === "v" ? "Local attention (predicted)" : "Modeled survival (cumulative, uncalibrated)")} />
+      {a.dropoffs.map((d, i) => <ReferenceArea key={i} x1={Math.floor(d.start)} x2={Math.ceil(d.end)} fill="#b4300c" fillOpacity={0.15} />)}
       <Area dataKey="v" stroke="#0f5d57" fill="#0f5d57" fillOpacity={0.2} isAnimationActive />
+      <Line dataKey="surv" stroke="#111" strokeDasharray="5 3" dot={false} isAnimationActive />
     </AreaChart></ResponsiveContainer></div>;
 }
 
 function Scores({ a, b }: { a: Analysis; b?: Analysis }) {
-  const items: [string, keyof Analysis["scores"], string][] = [["Retention Score", "retention", "Mean predicted attention across the episode"], ["Hook Score", "hook", "First 3 seconds"], ["Cliffhanger Score", "cliffhanger", "Last 5 seconds"], ["Unlock index", "unlock", "Uncalibrated index, not a purchase probability"]];
-  return <div className="grid">{items.map(([l, k, h]) => {
-    const d = b ? b.scores[k] - a.scores[k] : 0;
-    return <div className="stat" key={k}><div className="n">{b ? b.scores[k] : a.scores[k]}{b && <small className={d >= 0 ? "up" : "down"}> {d >= 0 ? "+" : ""}{d}</small>}</div><div className="l"><b>{l}</b><br />{h}</div></div>;
+  const items: [string, number, number | undefined, string, boolean?][] = [
+    ["Retention Score", a.scores.retention, b?.scores.retention, "Mean predicted attention. Not audience retention."],
+    ["Hook Score", a.scores.hook, b?.scores.hook, "First 3 seconds"],
+    ["Cliffhanger Score", a.scores.cliffhanger, b?.scores.cliffhanger, "Last 5 seconds"],
+    ["Unlock index", a.scores.unlock, b?.scores.unlock, "Uncalibrated index, not a purchase probability"],
+    ["Modeled completion %", a.modeledCompletion, b?.modeledCompletion, "Share still watching at the end, modeled"],
+    ["Early swipe risk %", a.earlySwipeRisk, b?.earlySwipeRisk, "Modeled chance of leaving in 3 s (lower is better)", true],
+  ];
+  return <div className="grid">{items.map(([l, v, w, h, inv]) => {
+    const d = w === undefined ? 0 : Math.round((w - v) * 10) / 10, good = inv ? d <= 0 : d >= 0;
+    return <div className="stat" key={l}><div className="n">{w ?? v}{w !== undefined && <small className={good ? "up" : "down"}> {d >= 0 ? "+" : ""}{d}</small>}</div><div className="l"><b>{l}</b><br />{h}</div></div>;
   })}</div>;
 }
 
@@ -55,6 +70,15 @@ function Dims({ a, b }: { a: Analysis; b?: Analysis }) {
   </tbody></table>;
 }
 
+function Compare({ a, b, title }: { a: Analysis; b: Analysis; title: string }) {
+  return <>
+    <h2>{title}</h2><Scores a={a} b={b} />
+    <div className="two"><div className="card"><h3>Original</h3><Strip a={a} /><small>{a.totalSec.toFixed(0)}s</small></div><div className="card"><h3>Changed</h3><Strip a={b} /><small>{b.totalSec.toFixed(0)}s ({(b.totalSec - a.totalSec).toFixed(0)}s, estimated)</small></div></div>
+    <div className="card"><Dims a={a} b={b} /></div>
+    {a.mode !== b.mode && <p className="err">The two versions were scored by different methods, so the comparison is not valid.</p>}
+  </>;
+}
+
 function DropCard({ d, open, onOpen }: { d: DropOff; open: boolean; onOpen: () => void }) {
   return <div className="card dropoff" onClick={onOpen}>
     <h3>{mmss(d.start)}-{mmss(d.end)} · predicted {d.attention}/100 · Pattern {d.pattern}: {d.patternName}</h3>
@@ -63,9 +87,9 @@ function DropCard({ d, open, onOpen }: { d: DropOff; open: boolean; onOpen: () =
     <p style={{ margin: 0 }}>{d.reason}</p>
     <p style={{ margin: "6px 0 0" }}><b>Try:</b> {d.fix}</p>
     {open && <div style={{ marginTop: 10, borderTop: "1px solid var(--line)", paddingTop: 8 }}>
-      <b>Evidence drawer</b>
-      <table><tbody>{d.refs.map((r, i) => <tr key={i}><td><a href={r.url} target="_blank" rel="noreferrer">{r.id}: {r.title}</a></td><td>{r.tag} ({r.status})</td><td>{r.note}<br /><small>{r.positionNote}</small></td></tr>)}</tbody></table>
-      <small>Replay peaks show what viewers rewatch, not where they leave. Sags are inferred, not measured drop-off. Library is a 5-graph draft read by hand, in 9-19 minute videos versus a 1-2 minute script (relative position proxy).</small>
+      <b>Evidence drawer</b> <small>(closest recorded observations from the verified library, ranked by BM25)</small>
+      {d.refs.length ? <table><tbody>{d.refs.map((r, i) => <tr key={i}><td><a href={r.url} target="_blank" rel="noreferrer">{r.id}: {r.title}</a></td><td>{r.tag} ({r.status})</td><td>{r.note}<br /><small>{r.positionNote}</small></td></tr>)}</tbody></table> : <p>No matching recorded observation. This flag rests on the rule only.</p>}
+      <small>Limits: replay peaks show what viewers rewatch, not where they leave; sags are inferred, not measured. The library is a 5-graph draft read by hand in 9-19 minute videos versus a 1-2 minute script (relative-position proxy). Timestamps in the sources were not recorded.</small>
     </div>}
   </div>;
 }
@@ -73,26 +97,50 @@ function DropCard({ d, open, onOpen }: { d: DropOff; open: boolean; onOpen: () =
 export default function Page() {
   const [tab, setTab] = useState<Tab>("Script Analyzer");
   const [script, setScript] = useState(WEAK);
-  const [a, setA] = useState<Analysis>();
+  const [a, setA] = useState<A>();
+  const [sem, setSem] = useState<string>("");
   const [rw, setRw] = useState<RewriteResult>();
-  const [edit, setEdit] = useState("");
+  const [accepted, setAccepted] = useState<Set<number>>(new Set());
   const [edited, setEdited] = useState<Analysis>();
+  const [wi, setWi] = useState<{ op: Op; before: Analysis; after: Analysis; changes: { what: string; why: string }[]; script: string }>();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [clock, setClock] = useState(["", ""]); // set after mount to avoid a server/client mismatch
-  useEffect(() => { const f = () => { const d = new Date(); setClock([d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" }), d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })]); }; f(); const t = setInterval(f, 30000); return () => clearInterval(t); }, []);
+  const [clock, setClock] = useState(["", ""]);
   const [open, setOpen] = useState<number>(-1);
   const [consent, setConsent] = useState(false);
+  const [focus, setFocus] = useState("auto");
+  const [beatNo, setBeatNo] = useState(0);
   const [ab, setAb] = useState<[string, string]>(["DANA: Liar! You told everyone my secret!\nMAYA: I never said a word. Check your phone.", "Hi everyone, welcome back. Today is the first day of school and I want to tell you about my morning.\nMAYA: It was a normal morning."]);
   const [abRes, setAbRes] = useState<[Analysis, Analysis]>();
+  const [eps, setEps] = useState([STRONG, WEAK, LANG.en].join("\n=== EPISODE ===\n"));
+  const [series, setSeries] = useState<any>();
   const [health, setHealth] = useState<{ name: string; status: string; detail: string }[]>();
+  const [snaps, setSnaps] = useState<(Prediction & { title: string })[]>([]);
+  const [snapIdx, setSnapIdx] = useState(0);
+  const [csv, setCsv] = useState("");
+  const [vrep, setVrep] = useState<{ r: ValidationReport; warnings: string[]; synthetic: boolean }>();
+
+  useEffect(() => { const f = () => { const d = new Date(); setClock([d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" }), d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })]); }; f(); const t = setInterval(f, 30000); return () => clearInterval(t); }, []);
+  useEffect(() => { try { setSnaps(JSON.parse(localStorage.getItem("swipe-snapshots") || "[]")); } catch { /* ignore corrupt storage */ } }, []);
 
   const run = async <T,>(f: () => Promise<T>) => { setBusy(true); setErr(""); try { return await f(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
-  const analyze = () => run(async () => { setA(await call<Analysis>("/api/analyze", { script })); setRw(undefined); setEdited(undefined); setOpen(-1); });
-  const doRewrite = (mode: "ai" | "rules") => run(async () => { const r = await call<RewriteResult>("/api/rewrite", { script, mode, consent }); setRw(r); setEdit(r.script); setEdited(undefined); setTab("Rewrite Studio"); });
-  const rescore = () => run(async () => setEdited(await call<Analysis>("/api/analyze", { script: edit })));
-  const accept = () => { setScript(edit); setA(edited ?? rw?.after); setRw(undefined); setEdited(undefined); setTab("Script Analyzer"); };
+  // Progressive: the rule-based result shows at once; the semantic pass (needs consent) upgrades it when it returns.
+  const analyze = () => run(async () => {
+    setRw(undefined); setEdited(undefined); setWi(undefined); setOpen(-1); setSem("");
+    const base = await call<A>("/api/analyze", { script }); setA(base);
+    if (consent) {
+      setSem("Semantic pass running…");
+      call<A>("/api/analyze", { script, semantic: true }).then((h) => { setA(h); setSem(h.semantic?.status === "unavailable" ? `Semantic pass unavailable (${h.semantic.error}). Showing the rule-based scorer.` : `Hybrid scoring: semantic features from ${h.semantic?.model} (${h.semantic?.status}).`); }).catch((e) => setSem("Semantic pass failed: " + e.message));
+    } else setSem("Rule-based scoring. Tick the consent box to add the AI semantic pass.");
+  });
+  const doRewrite = (mode: "ai" | "rules", f = focus) => run(async () => { const r = await call<RewriteResult>("/api/rewrite", { script, mode, consent, focus: f, beat: beatNo }); setRw(r); setAccepted(new Set(r.edits.map((e) => e.i))); setEdited(undefined); setTab("Rewrite Studio"); });
+  const chosen = rw ? rw.edits.filter((e) => accepted.has(e.i)) : [];
+  const chosenScript = rw ? applyEdits(rw.before.beats, chosen) : "";
+  const rescore = () => run(async () => setEdited(await call<Analysis>("/api/analyze", { script: chosenScript, semantic: rw?.after.mode === "hybrid" })));
+  const accept = () => { setScript(chosenScript); setA(undefined); setRw(undefined); setEdited(undefined); setTab("Script Analyzer"); };
   const loadTab = (t: Tab) => { setTab(t); setErr(""); if (t === "Integrations" && !health) call<typeof health>("/api/health").then(setHealth).catch((e) => setErr(e.message)); };
+  const save = () => { if (!a) return; const p = { rubricVersion: a.rubricVersion, totalSec: a.totalSec, survival: a.survival, dropoffs: a.dropoffs.map((d) => ({ start: d.start, end: d.end })), createdAt: new Date().toISOString(), title: script.slice(0, 40).replace(/\n/g, " ") }; const n = [...snaps, p].slice(-10); setSnaps(n); setSnapIdx(n.length - 1); localStorage.setItem("swipe-snapshots", JSON.stringify(n)); };
+  const doValidate = (text: string, synthetic: boolean) => { try { setErr(""); const p = parseRetentionCsv(text); const s = snaps[snapIdx]; if (!s) throw new Error("Save a prediction snapshot first (Script Analyzer > Save prediction)."); setVrep({ r: validate(s, p.points), warnings: p.warnings, synthetic }); } catch (e) { setVrep(undefined); setErr((e as Error).message); } };
 
   return <>
     <div className="bar"><div><span className="logo">☼</span><span>Swipe Predictor</span></div><div><span>{clock[0]}</span><span>{clock[1]}</span></div></div>
@@ -102,24 +150,34 @@ export default function Page() {
 
       {tab === "Script Analyzer" && <>
         <h1>See where viewers may swipe, before you shoot.</h1>
-        <p className="lead">Paste a 1-2 minute micro-drama script. Get a predicted second-by-second attention heatmap, the likely drop-off moments with reasons, and fixes. Built for Magicroll AI, Quest 02.</p>
+        <p className="lead">Predict → Explain → Improve → Publish → Measure → Calibrate. Paste a 1-2 minute script in English, Hindi, Hinglish, Telugu or Tamil (non-English is experimental). Built for Magicroll AI, Quest 02.</p>
         <Disclaimer />
-        <div className="row"><button className="btn sec" onClick={() => setScript(STRONG)}>Load sample: strong</button><button className="btn sec" onClick={() => setScript(WEAK)}>Load sample: weak</button><small>Samples are original test scripts. Format: <code>NAME: line</code>, action lines, <code>(beat)</code> for pauses.</small></div>
+        <div className="row"><button className="btn sec" onClick={() => setScript(STRONG)}>Sample: strong</button><button className="btn sec" onClick={() => setScript(WEAK)}>Sample: weak</button>
+          {(["hinglish", "hi", "te", "ta"] as const).map((k) => <button key={k} className="btn sec" onClick={() => setScript(LANG[k])}>Sample: {k}</button>)}</div>
         <textarea value={script} onChange={(e) => setScript(e.target.value)} aria-label="Script" />
-        <div className="row"><button className="btn" disabled={busy || !script.trim()} onClick={analyze}>{busy ? "Analyzing…" : "Predict attention"}</button><small>Scripts are scored in memory and not stored.</small></div>
+        <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> I consent to sending this script to the configured AI provider (Gemini or OpenRouter, then Anthropic) for the semantic pass and rewrites.</label>
+        <div className="row"><button className="btn" disabled={busy || !script.trim()} onClick={analyze}>{busy ? "Analyzing…" : "Predict attention"}</button><small>Scripts are processed in memory and never stored. {sem}</small></div>
         {a && <>
-          <h2>Predicted attention · {a.totalSec.toFixed(0)}s (estimated timing: dialogue at 2.5 words/sec)</h2>
+          <h2>Predicted attention · {a.totalSec.toFixed(0)}s (estimated timing)</h2>
+          <div className="row"><span className="tag">{a.mode === "hybrid" ? "hybrid: semantic + rules" : "rules only"}</span><span className={`tag ${a.language.experimental ? "low" : ""}`}>{a.language.name}{a.language.codeSwitching ? " + code-switching" : ""}{a.language.experimental ? " (experimental)" : ""}</span><span className="tag">rubric v{a.rubricVersion}</span></div>
           <Scores a={a} />
-          <div className="card"><Chart a={a} /><Strip a={a} onPick={(s) => { const i = a.dropoffs.findIndex((d) => s >= d.start && s <= d.end); if (i >= 0) setOpen(i); }} /><small>Warm = predicted low attention, teal = predicted high. Shaded bands are likely drop-off intervals; click a cell inside one to open its evidence.</small></div>
+          <div className="card"><Chart a={a} onPick={(s) => { const i = a.dropoffs.findIndex((d) => s >= d.start && s <= d.end); if (i >= 0) setOpen(i); }} /><Strip a={a} onPick={(s) => { const i = a.dropoffs.findIndex((d) => s >= d.start && s <= d.end); if (i >= 0) setOpen(i); }} />
+            <small>Teal area = local attention at each second. Dashed line = modeled cumulative survival (fixed parameters, uncalibrated). Shaded bands are likely drop-offs; click inside one to open its evidence.</small></div>
           <h2>Likely drop-off moments</h2>
           {a.dropoffs.length === 0 && <p>No beat met the drop-off rules. That is a prediction from the rules, not proof viewers will stay.</p>}
           {a.dropoffs.map((d, i) => <DropCard key={i} d={d} open={open === i} onOpen={() => setOpen(open === i ? -1 : i)} />)}
-          {a.findings.length > 0 && <div className="card"><h3>Script-level pattern findings</h3><ul>{a.findings.map((f, i) => <li key={i}>Pattern {f.pattern}: {f.text}</li>)}</ul></div>}
+          {a.findings.length > 0 && <div className="card"><h3>Script-level findings</h3><ul>{a.findings.map((f, i) => <li key={i}>Pattern {f.pattern}: {f.text}</li>)}</ul></div>}
           <h2>Dimension breakdown</h2><div className="card"><Dims a={a} /></div>
-          <div className="card"><h3>Fix it</h3>
-            <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> I consent to sending this script to the configured AI provider (Gemini, Anthropic or OpenRouter) for a rewrite.</label>
-            <div className="row"><button className="btn" disabled={busy || !consent} onClick={() => doRewrite("ai")}>AI rewrite and re-score</button><button className="btn sec" disabled={busy} onClick={() => doRewrite("rules")}>Rule-based edit and re-score</button></div>
-            <small>The rule-based edit only trims, drops repeated beats and moves existing lines. It writes no new story.</small></div>
+          <div className="card"><h3>Improve it</h3>
+            <div className="row"><label>Focus <select value={focus} onChange={(e) => setFocus(e.target.value)}>{["auto", "hook", "exposition", "stakes", "pacing", "cliffhanger", "beat"].map((f) => <option key={f}>{f}</option>)}</select></label>
+              {focus === "beat" && <label>Beat # <input type="number" min={0} max={a.beats.length - 1} value={beatNo} onChange={(e) => setBeatNo(+e.target.value)} style={{ width: 60 }} /></label>}
+              <button className="btn" disabled={busy || !consent} onClick={() => doRewrite("ai")}>AI rewrite and re-score</button><button className="btn sec" disabled={busy} onClick={() => doRewrite("rules")}>Rule-based edit</button></div>
+            <small>AI rewrite needs the consent box and a key. The rule-based edit only trims or removes existing lines and writes no new story. Beats: {a.beats.map((b) => b.i).join(", ") ? `0 to ${a.beats.length - 1}` : ""}.</small></div>
+          <div className="card"><h3>What if…? <small>(deterministic edits through the same scorer)</small></h3>
+            <div className="row">{OPS.map((op) => <button key={op} className="btn sec" disabled={busy} onClick={() => run(async () => setWi({ op, ...(await call<any>("/api/whatif", { script, op })) }))}>{OP_LABEL[op]}</button>)}
+              <button className="btn sec" disabled={busy || !consent} onClick={() => doRewrite("ai", "stakes")}>Stronger conflict (AI)</button><button className="btn sec" disabled={busy || !consent} onClick={() => doRewrite("ai", "cliffhanger")}>Alternative cliffhanger (AI)</button></div></div>
+          {wi && <><Compare a={wi.before} b={wi.after} title={`What if: ${OP_LABEL[wi.op]}`} />{wi.changes.length ? <div className="card"><ul>{wi.changes.map((c, i) => <li key={i}>{c.what} <i>{c.why}</i></li>)}</ul><div className="row"><button className="btn" onClick={() => { setScript(wi.script); setA(undefined); setWi(undefined); }}>Apply to script</button></div></div> : <p>This scenario found nothing to change in this script.</p>}</>}
+          <div className="row"><button className="btn sec" onClick={save}>Save prediction (for validation)</button><small>Stores scores, survival curve and drop-off times in this browser only, not the script.</small></div>
           <small>{a.methodNote}</small>
         </>}
       </>}
@@ -127,46 +185,76 @@ export default function Page() {
       {tab === "Rewrite Studio" && <>
         <h1>Rewrite Studio</h1><Disclaimer />
         {!rw ? <p>Analyze a script first, then choose a rewrite from the Script Analyzer.</p> : <>
-          <p>Mode: <b>{rw.mode === "ai" ? `AI rewrite (${rw.provider})` : "rule-based edit"}</b>. Both versions use the same scorer. Review, edit, re-score, then accept or reject.</p>
-          <div className="two"><div><h3>Original</h3><textarea readOnly value={script} /></div><div><h3>Suggested (editable)</h3><textarea value={edit} onChange={(e) => { setEdit(e.target.value); setEdited(undefined); }} /></div></div>
-          <div className="row"><button className="btn sec" disabled={busy} onClick={rescore}>Re-score my edits</button><button className="btn" onClick={accept}>Accept this version</button><button className="btn sec" onClick={() => { setRw(undefined); setTab("Script Analyzer"); }}>Reject</button></div>
-          {(() => { const b = edited ?? rw.after; return <>
-            <h2>Before and after (predicted)</h2><Scores a={rw.before} b={b} />
-            <div className="two"><div className="card"><h3>Original</h3><Strip a={rw.before} /><small>{rw.before.totalSec.toFixed(0)}s</small></div><div className="card"><h3>Revised</h3><Strip a={b} /><small>{b.totalSec.toFixed(0)}s ({(b.totalSec - rw.before.totalSec).toFixed(0)}s change, estimated)</small></div></div>
-            <div className="card"><Dims a={rw.before} b={b} /></div>
-            <h2>What changed</h2><div className="card">{rw.changes.length ? <ul>{rw.changes.map((c, i) => <li key={i}><b>{c.beats}</b>: {c.what} <i>{c.why}</i></li>)}</ul> : <p>No edits were made.</p>}</div>
-            <h2>Remaining weaknesses</h2>{b.dropoffs.length ? b.dropoffs.map((d, i) => <div className="card" key={i}><b>{mmss(d.start)}-{mmss(d.end)} · {d.attention}/100</b> · {d.reason}</div>) : <p>None flagged by the rules.</p>}
-          </>; })()}
+          <p>Mode: <b>{rw.mode === "ai" ? `AI rewrite (${rw.provider})` : "rule-based edit"}</b> · focus: <b>{rw.focus}</b> · scored by <b>{rw.after.mode}</b> for both versions. Accept or reject each change, re-score, then apply.</p>
+          {rw.edits.length === 0 && <p className="err">No edits were produced for this focus.</p>}
+          {rw.edits.map((e) => { const b = rw.before.beats[e.i]; return <div className="card" key={e.i}>
+            <label><input type="checkbox" checked={accepted.has(e.i)} onChange={() => { const s = new Set(accepted); s.has(e.i) ? s.delete(e.i) : s.add(e.i); setAccepted(s); setEdited(undefined); }} /> <b>Beat {e.i} ({mmss(b.start)})</b>: {e.what}</label>
+            <div className="two"><div><small>Original</small><p style={{ margin: 0 }}>{b.speaker ? b.speaker + ": " : ""}{b.text}</p></div><div><small>Suggested</small><p style={{ margin: 0 }}>{e.text ? (b.speaker ? b.speaker + ": " : "") + e.text : "(beat removed)"}</p></div></div><small>{e.why}</small></div>; })}
+          <div className="card"><h3>Continuity check</h3>
+            <p>Names preserved: <b>{rw.check.deterministic.namesKept ? "yes" : "NO, missing " + rw.check.deterministic.missingNames.join(", ")}</b> · language preserved: <b>{rw.check.deterministic.languageKept ? "yes" : "NO"}</b> · length change: <b>{rw.check.deterministic.growthPct}%</b> · new content words: <b>{rw.check.deterministic.noveltyPct}%</b></p>
+            {"unavailable" in rw.check.independent ? <small>Independent model check not run: {rw.check.independent.unavailable}</small> : <p>Independent check ({rw.check.independent.by}): continuity {rw.check.independent.continuity}/100, characters {rw.check.independent.characters ? "kept" : "CHANGED"}, tone {rw.check.independent.tone ? "kept" : "CHANGED"}, rubric-gaming risk <b>{rw.check.independent.gaming}</b>. {rw.check.independent.notes}</p>}</div>
+          <div className="row"><button className="btn sec" disabled={busy || !chosen.length} onClick={rescore}>Re-score selected changes</button><button className="btn" disabled={!chosen.length} onClick={accept}>Apply selected ({chosen.length})</button><button className="btn sec" onClick={() => { setRw(undefined); setTab("Script Analyzer"); }}>Reject all</button></div>
+          {rw.trust === "review" && <p className="err">Do not trust the score change below. The checks suggest this rewrite changed the story, characters or tone, or could not be independently verified (new-content share {rw.check.deterministic.noveltyPct}%). A higher score from invented drama is not an improvement.</p>}
+          <Compare a={rw.before} b={edited ?? rw.after} title="Before and after (modeled)" />
+          {chosen.length !== rw.edits.length && !edited && <p className="note">You changed the selection. The numbers above are for all suggested edits until you press Re-score.</p>}
+          <h2>Remaining weaknesses</h2>{(edited ?? rw.after).dropoffs.length ? (edited ?? rw.after).dropoffs.map((d, i) => <div className="card" key={i}><b>{mmss(d.start)}-{mmss(d.end)} · {d.attention}/100</b> · {d.reason}</div>) : <p>None flagged by the rules.</p>}
         </>}
       </>}
 
       {tab === "Opening A/B" && <>
-        <h1>Opening A/B</h1><Disclaimer /><p className="lead">Paste two openings (a few lines each). Both go through the same scorer. This is an AI-style prediction, not a real audience test. Short snippets have little context, so Cliffhanger and Retention are not shown here.</p>
+        <h1>Opening A/B</h1><Disclaimer /><p className="lead">Paste two openings. Both go through the same scorer. This is a modeled comparison, not a real audience test. Short snippets have little context, so Cliffhanger and Retention are not shown.</p>
         <div className="two">{[0, 1].map((i) => <div key={i}><h3>Opening {"AB"[i]}</h3><textarea value={ab[i]} onChange={(e) => setAb((p) => (i ? [p[0], e.target.value] : [e.target.value, p[1]]))} /></div>)}</div>
         <div className="row"><button className="btn" disabled={busy} onClick={() => run(async () => setAbRes([await call<Analysis>("/api/analyze", { script: ab[0] }), await call<Analysis>("/api/analyze", { script: ab[1] })]))}>Compare</button></div>
         {abRes && <div className="card"><table><thead><tr><th></th><th>A</th><th>B</th></tr></thead><tbody>
           {(["hook", "conflict", "curiosity", "emotion", "clarity", "pace"] as const).map((k) => <tr key={k}><td style={{ textTransform: "capitalize" }}>{k === "hook" ? "Hook (first 3s)" : k}</td><td>{abRes[0].dims[k]}</td><td>{abRes[1].dims[k]}</td></tr>)}
+          <tr><td>Early swipe risk (modeled, lower is better)</td><td>{abRes[0].earlySwipeRisk}%</td><td>{abRes[1].earlySwipeRisk}%</td></tr>
           <tr><td>Estimated length</td><td>{abRes[0].totalSec.toFixed(0)}s</td><td>{abRes[1].totalSec.toFixed(0)}s</td></tr></tbody></table>
-          <p><b>{abRes[0].scores.hook === abRes[1].scores.hook ? "Tie on Hook Score." : `Predicted stronger opening: ${abRes[0].scores.hook > abRes[1].scores.hook ? "A" : "B"}`}</b> (by Hook Score, the first 3 seconds). Reasons: compare the Conflict and Curiosity rows above; Pattern A asks for early conflict followed by new information.</p></div>}
+          <p><b>{abRes[0].scores.hook === abRes[1].scores.hook ? "Tie on Hook Score." : `Modeled stronger opening: ${abRes[0].scores.hook > abRes[1].scores.hook ? "A" : "B"}`}</b> (by Hook Score). Compare the Conflict and Curiosity rows for the reason; Pattern A asks for early conflict followed by new information.</p></div>}
+      </>}
+
+      {tab === "Series" && <>
+        <h1>Series</h1><Disclaimer /><p className="lead">Put 2 to 8 episodes in the box, separated by a line like <code>=== EPISODE ===</code>. Episodes are analysed three at a time. The semantic pass is not used here, so all episodes are scored by the same rule method.</p>
+        <textarea style={{ minHeight: 280 }} value={eps} onChange={(e) => setEps(e.target.value)} aria-label="Episodes" />
+        <div className="row"><button className="btn" disabled={busy} onClick={() => run(async () => setSeries(await call<any>("/api/series", { episodes: eps.split(/^={3,}.*$/m).map((s) => s.trim()).filter(Boolean) })))}>Analyze series</button><small>Samples: strong, weak, English equivalent.</small></div>
+        {series && <>
+          <div className="grid"><div className="stat"><div className="n">{series.report.hookConsistency}</div><div className="l"><b>Hook consistency</b><br />100 = same hook strength every episode</div></div><div className="stat"><div className="n">{series.report.cliffhangerConsistency}</div><div className="l"><b>Cliffhanger consistency</b></div></div><div className="stat"><div className="n" style={{ textTransform: "capitalize" }}>{series.report.conflictProgression}</div><div className="l"><b>Conflict progression</b><br />trend of mean Conflict across episodes</div></div></div>
+          <div className="card"><table><thead><tr><th>Ep</th><th>Hook</th><th>Retention</th><th>Cliffhanger</th><th>Composite</th><th>Early swipe risk</th><th>Drop-offs</th></tr></thead><tbody>{series.report.episodes.map((e: any) => <tr key={e.ep}><td>{e.ep}</td><td>{e.hook}</td><td>{e.retention}</td><td>{e.cliffhanger}</td><td>{e.composite}</td><td>{e.earlySwipeRisk}%</td><td>{e.dropoffs}</td></tr>)}</tbody></table></div>
+          <h2>Priority rewrites</h2>{series.report.priorities.map((p: any) => <div className="card" key={p.ep}><b>Episode {p.ep}</b> (weakest first){p.top ? <p style={{ margin: "4px 0 0" }}>{p.top.at}: {p.top.reason} <b>Try:</b> {p.top.fix}</p> : <p>No drop-off flagged.</p>}</div>)}
+          {series.report.repeatedPatterns.length > 0 && <div className="card"><h3>Repeated patterns</h3><ul>{series.report.repeatedPatterns.map((p: any, i: number) => <li key={i}>{p.pattern} ({p.episodes} episodes)</li>)}</ul></div>}
+          {series.errors.length > 0 && <p className="err">{series.errors.join(" ")}</p>}
+        </>}
+      </>}
+
+      {tab === "Validate" && <>
+        <h1>Validate</h1>
+        <div className="note"><b>Empirical validation is pending.</b> No real audience retention data exists for these scripts, so no accuracy claim is made. This tab compares one saved prediction with a retention CSV you are authorized to use, and reports errors. It does not retrain or change the scoring: calibration is a manual step (review the errors, then change the versioned parameters in <code>lib/score.ts</code>).</div>
+        <p className="lead">1) Save a prediction in the Script Analyzer. 2) Publish and wait for data. 3) Paste a CSV with a time column (seconds) and a retention column (0-100 or a 0-1 ratio). Replay (Most Replayed) data is a different thing and should not be pasted here.</p>
+        <div className="row"><label>Saved prediction <select value={snapIdx} onChange={(e) => setSnapIdx(+e.target.value)}>{snaps.length ? snaps.map((s, i) => <option key={i} value={i}>{s.title} · {s.createdAt.slice(0, 16)} · rubric v{s.rubricVersion}</option>) : <option>none yet</option>}</select></label></div>
+        <textarea value={csv} onChange={(e) => setCsv(e.target.value)} placeholder="time,retention&#10;0,100&#10;5,82&#10;..." aria-label="Retention CSV" style={{ minHeight: 140 }} />
+        <div className="row"><button className="btn" disabled={!csv.trim()} onClick={() => doValidate(csv, false)}>Compare</button><button className="btn sec" onClick={() => { setCsv(SYNTHETIC_FIXTURE_CSV); doValidate(SYNTHETIC_FIXTURE_CSV, true); }}>Try the synthetic fixture</button></div>
+        {vrep && <div className="card">{vrep.synthetic && <p className="err">Synthetic fixture: this demonstrates the workflow only. It is not real data.</p>}
+          <table><tbody>{([["Points compared", vrep.r.n], ["Retention MAE (survival vs actual, points)", vrep.r.mae], ["Rank correlation (Spearman)", vrep.r.spearman], ["Drop-off precision", vrep.r.precision], ["Drop-off recall", vrep.r.recall], ["F1", vrep.r.f1], ["Mean timestamp error (s)", vrep.r.timestampErrorSec], ["Actual drops found at (s)", vrep.r.actualDrops.join(", ") || "none"]] as const).map(([k, v]) => <tr key={k}><td>{k}</td><td>{v === null ? "n/a" : String(v)}</td></tr>)}</tbody></table>
+          <ul>{[...vrep.r.notes, ...vrep.warnings].map((n, i) => <li key={i}><small>{n}</small></li>)}</ul></div>}
       </>}
 
       {tab === "Reference Library" && <>
         <h1>Reference Library</h1>
-        <div className="note">Draft v0.1 from the supplied file: 9 English-language scripted school dramas (target 10-12). Only L1-L5 have a confirmed Most Replayed graph; only L4 and L5 are fully tagged. Views and comments read from YouTube on 10 Dec 2026. Adding videos is a data edit in <code>lib/library.ts</code> (no in-app form yet).</div>
+        <div className="note">Draft v0.1 from the supplied file: 9 English-language scripted school dramas (target 10-12; no Indian-language or true micro-drama references yet). Only L1-L5 have a confirmed Most Replayed graph; only L4 and L5 are fully tagged. Views and comments read from YouTube on 10 Dec 2026. Evidence types kept apart: <b>replay proxy</b> (hand-read graph), <b>public engagement</b> (views, comments), <b>human annotation</b> (peak/sag tags). No actual audience retention and no AI-derived annotations are stored here. Add references by editing <code>lib/library.ts</code>.</div>
         <table><thead><tr><th>ID</th><th>Video</th><th>Views</th><th>Comments</th><th>Length</th><th>Graph</th><th>Tagged</th></tr></thead><tbody>
           {REFS.map((r) => <tr key={r.id}><td>{r.id}</td><td><a href={watchUrl(r.id)} target="_blank" rel="noreferrer">{r.title}</a><br /><small>{r.channel}</small></td><td>{r.views}</td><td>{r.comments}</td><td>{r.length}</td><td>{r.graphChecked ? "checked" : "not checked"}</td><td>{r.tagged}</td></tr>)}</tbody></table>
       </>}
 
       {tab === "Pattern Explorer" && <>
-        <h1>Pattern Explorer</h1><div className="note">Pattern frequencies are not shown: the file says counts must be recomputed by code once the library has 10-12 tagged videos. Each pattern lists the references that currently support it and whether the reading is observed or still a hypothesis.</div>
-        {PATTERNS.map((p) => <div className="card" key={p.id}><h3>Pattern {p.id}: {p.name}</h3><p><b>Rule:</b> {p.rule}</p><p><b>Score effect:</b> {p.effect}</p>
-          <table><tbody>{EVIDENCE.filter((e) => e.pattern === p.id).map((e, i) => <tr key={i}><td><a href={watchUrl(e.ref)} target="_blank" rel="noreferrer">{e.ref}</a></td><td>{e.tag} ({e.kind})</td><td>{e.status}</td><td>{e.note}</td></tr>)}</tbody></table></div>)}
+        <h1>Pattern Explorer</h1><div className="note">Counts are computed from the recorded observations. They are small and observational, from 5 hand-read graphs, so they describe coverage and do not show frequency or cause.</div>
+        {PATTERNS.map((p) => { const st = patternStats().find((s) => s.id === p.id)!; return <div className="card" key={p.id}><h3>Pattern {p.id}: {p.name}</h3><p><b>Rule:</b> {p.rule}</p><p><b>Score effect:</b> {p.effect}</p>
+          <p><span className="tag">{st.observations} observations</span><span className="tag">{st.distinctRefs} of {st.eligible} graph-checked videos ({st.coveragePct}%)</span><span className="tag">{st.observed} observed</span><span className="tag low">{st.hypotheses} hypotheses</span><span className="tag">library total {st.libraryTotal}</span></p>
+          <table><tbody>{EVIDENCE.filter((e) => e.pattern === p.id).map((e, i) => <tr key={i}><td><a href={watchUrl(e.ref)} target="_blank" rel="noreferrer">{e.ref}</a></td><td>{e.tag} ({e.kind})</td><td>{e.status}</td><td>{e.note}</td></tr>)}</tbody></table></div>; })}
       </>}
 
       {tab === "Integrations" && <>
         <h1>Integrations</h1><p className="lead">Core scoring needs none of these. Status comes from a minimal live request where one is implemented.</p>
         {!health ? <p>Checking…</p> : <table><thead><tr><th>Integration</th><th>Status</th><th>Detail</th></tr></thead><tbody>{health.map((h) => <tr key={h.name}><td>{h.name}</td><td>{h.status}</td><td>{h.detail}</td></tr>)}</tbody></table>}
-        <div className="note">Not built in this version: Video Intelligence (FFmpeg, PySceneDetect, OpenCV, MediaPipe), YouTube Analytics OAuth/CSV import, automated YouTube ingestion, and Market Intelligence. See the README.</div>
+        <div className="note">Not built: Video Intelligence (FFmpeg, PySceneDetect, OpenCV, MediaPipe), YouTube Analytics OAuth, automated YouTube ingestion, persistent project history, and Market Intelligence. See the README.</div>
       </>}
     </main>
   </>;

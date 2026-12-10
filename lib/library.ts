@@ -64,3 +64,14 @@ export const EVIDENCE: Evidence[] = [
 export function confidenceOf(ev: Evidence[]): "low" | "medium" {
   return new Set(ev.filter((e) => e.status === "observed").map((e) => e.ref)).size >= 2 ? "medium" : "low";
 }
+
+// Computed from the evidence list above. Draft data: tags come from 5 hand-read graphs, so these are coverage counts, not frequencies or causes.
+export function patternStats() {
+  const eligible = REFS.filter((r) => r.graphChecked).length;
+  return PATTERNS.map((p) => {
+    const ev = EVIDENCE.filter((e) => e.pattern === p.id);
+    const refs = new Set(ev.map((e) => e.ref));
+    return { id: p.id, observations: ev.length, distinctRefs: refs.size, observed: ev.filter((e) => e.status === "observed").length,
+      hypotheses: ev.filter((e) => e.status === "hypothesis").length, eligible, libraryTotal: REFS.length, coveragePct: Math.round((refs.size / eligible) * 100) };
+  });
+}

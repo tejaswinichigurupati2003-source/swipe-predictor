@@ -1,41 +1,45 @@
-// Server-only LLM access. Providers are tried in order; keys never leave the server.
-const T = 45_000;
+// Server-only LLM access. Providers are tried in order within one overall deadline; keys never leave the server.
 export type Provider = "gemini" | "anthropic" | "openrouter";
 export const configured = (): Provider[] =>
   (["gemini", "anthropic", "openrouter"] as Provider[]).filter((p) => !!process.env[`${p.toUpperCase()}_API_KEY`]);
+export const modelOf = (p: Provider) => {
+  const e = process.env;
+  return p === "gemini" ? e.GEMINI_MODEL || "gemini-2.5-flash" : p === "anthropic" ? e.ANTHROPIC_MODEL || "claude-sonnet-5-5" : e.OPENROUTER_MODEL || "google/gemini-2.5-flash";
+};
 
-async function post(url: string, headers: Record<string, string>, body: unknown): Promise<any> {
-  let last: unknown;
-  for (let a = 0; a < 2; a++) { // one bounded retry on 429/5xx
-    const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(T) });
-    if (r.ok) return r.json();
-    last = new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
-    if (r.status !== 429 && r.status < 500) break;
-    await new Promise((s) => setTimeout(s, 1500));
-  }
-  throw last;
+async function post(url: string, headers: Record<string, string>, body: unknown, ms: number): Promise<any> {
+  const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 160)}`);
+  return r.json();
 }
 
-export async function askJson(prompt: string): Promise<{ text: string; provider: Provider }> {
-  const errs: string[] = [];
-  for (const p of configured()) {
+export interface AskOpts { order?: Provider[]; deadlineMs?: number; exclude?: Provider[] }
+// One attempt per provider, then fall through to the next; stops when the deadline is spent (keeps us inside serverless limits).
+export async function askJson(prompt: string, o: AskOpts = {}): Promise<{ text: string; provider: Provider; model: string }> {
+  const end = Date.now() + (o.deadlineMs ?? 40_000), errs: string[] = [];
+  const have = configured().filter((p) => !o.exclude?.includes(p));
+  const order = o.order ? o.order.filter((p) => have.includes(p)) : have;
+  for (const p of order) {
+    const left = end - Date.now();
+    if (left < 3000) { errs.push("deadline reached"); break; }
+    const ms = Math.min(left, 25_000), e = process.env;
     try {
-      const e = process.env;
       if (p === "gemini") {
-        const m = e.GEMINI_MODEL || "gemini-2.5-flash";
-        const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { "x-goog-api-key": e.GEMINI_API_KEY! },
-          { contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.4 } });
-        return { text: j.candidates[0].content.parts[0].text, provider: p };
+        const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${modelOf(p)}:generateContent`, { "x-goog-api-key": e.GEMINI_API_KEY! },
+          { contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.2 } }, ms);
+        return { text: j.candidates[0].content.parts[0].text, provider: p, model: modelOf(p) };
       }
       if (p === "anthropic") {
         const j = await post("https://api.anthropic.com/v1/messages", { "x-api-key": e.ANTHROPIC_API_KEY!, "anthropic-version": "2023-06-01" },
-          { model: e.ANTHROPIC_MODEL || "claude-sonnet-5-5", max_tokens: 4000, messages: [{ role: "user", content: prompt }] });
-        return { text: j.content[0].text, provider: p };
+          { model: modelOf(p), max_tokens: 4000, messages: [{ role: "user", content: prompt }] }, ms);
+        return { text: j.content[0].text, provider: p, model: modelOf(p) };
       }
       const j = await post("https://openrouter.ai/api/v1/chat/completions", { authorization: `Bearer ${e.OPENROUTER_API_KEY}` },
-        { model: e.OPENROUTER_MODEL || "google/gemini-2.5-flash", messages: [{ role: "user", content: prompt }] });
-      return { text: j.choices[0].message.content, provider: p };
+        { model: modelOf(p), messages: [{ role: "user", content: prompt }] }, ms);
+      return { text: j.choices[0].message.content, provider: p, model: modelOf(p) };
     } catch (err) { errs.push(`${p}: ${(err as Error).message}`); }
   }
   throw new Error(errs.length ? errs.join(" | ") : "No LLM key configured.");
 }
+
+export const parseJson = (t: string) => JSON.parse(t.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
