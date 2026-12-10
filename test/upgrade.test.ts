@@ -5,7 +5,7 @@ import { analyzeAll, extractSemantic, buildPrompt } from "../lib/semantic.ts";
 import { applyEdits } from "../lib/edits.ts";
 import { checkDeterministic } from "../lib/rewrite.ts";
 import { retrieve } from "../lib/retrieve.ts";
-import { REFS, EVIDENCE, patternStats } from "../lib/library.ts";
+import { REFS, PEAKS, patternCounts } from "../lib/library.ts";
 import { seriesReport } from "../lib/series.ts";
 import { whatIf, OPS } from "../lib/whatif.ts";
 import { STRONG, WEAK, LANG } from "../lib/samples.ts";
@@ -87,11 +87,11 @@ test("rewrite preserves speakers by construction; missing names and language dri
 test("citations only come from the verified library; missing data gives no fabricated references", () => {
   for (const a of [analyze(STRONG), analyze(WEAK)]) for (const d of a.dropoffs) for (const r of d.refs) {
     const ref = REFS.find((x) => x.id === r.id)!;
-    assert.ok(ref && r.url.endsWith(ref.videoId));
-    assert.ok(EVIDENCE.some((e) => e.ref === r.id && e.tag === r.tag));
+    assert.ok(ref && r.url.includes(ref.videoId));
+    assert.ok(PEAKS.some((e) => e.ref === r.id && e.tag === r.tag && e.note === r.note)); // every cited peak is a recorded one
   }
-  assert.deepEqual(retrieve("zzzz qqqq", "A"), []);
-  patternStats().forEach((p) => assert.ok(p.distinctRefs <= p.eligible || p.distinctRefs <= p.libraryTotal));
+  assert.deepEqual(retrieve("zzzz qqqq"), []);
+  patternCounts().forEach((p) => assert.ok(p.count <= p.total && p.videos.every((v) => REFS.some((r) => r.id === v))));
 });
 test("model failure, timeout and malformed JSON all fall back to the rule scorer", async () => {
   for (const f of [async () => { throw new Error("network down"); }, async () => gem("not json {{"), async () => gem({ beats: "oops" }), async () => ({ ok: false, status: 429, text: async () => "rate limit" }) as unknown as Response]) {

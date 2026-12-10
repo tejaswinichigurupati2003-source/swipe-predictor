@@ -1,103 +1,122 @@
-// Deterministic attention estimator. Same script in => same numbers out. No model calls here.
-// Patterns A-D and the drop-off rules come from swipe-pattern-logic.md; weights, lexicons and
-// durations other than 2.5 words/sec are OUR assumptions (the "main scoring design" file was not supplied).
-import { PATTERNS, REFS, confidenceOf, watchUrl, type PatternId } from "./library.ts";
+// Deterministic attention estimator following scoring-rubric.md v2 (sections 4-10). Same script in => same numbers out. No model calls here.
+// Choices the rubric does not fix are marked "extension" and listed in the README.
+import { countOf, patternCounts, REFS, watchUrl } from "./library.ts";
 import { retrieve } from "./retrieve.ts";
 
-export const RUBRIC_VERSION = "2.0";
+export const RUBRIC_VERSION = "3.0";
 export const DISCLAIMER =
-  "Attention scores are AI-generated estimates based on script characteristics and reference evidence. They are not measured audience retention or guaranteed viewer behaviour.";
+  "Attention scores are AI estimates, not real audience data for this script. Attention scores are AI-generated estimates based on script characteristics and reference evidence. They are not measured audience retention or guaranteed viewer behaviour.";
 export const METHOD_NOTE =
-  "The base estimator is a deterministic rule-based scorer (keyword and structure features, timing from word counts). AI is used only to draft rewrites, which are re-scored by this same scorer.";
+  "The base estimator is a deterministic rule-based scorer (the rubric's fallback features and formulas, timing from word counts). An optional AI pass adds semantic features that blend 50/50 into the same formulas; AI also drafts rewrites, which are re-scored by this same scorer.";
 
-export interface Dims { conflict: number; curiosity: number; emotion: number; pace: number; clarity: number }
+export interface Dims { hook: number; conflict: number; curiosity: number; emotion: number; pace: number; clarity: number }
 export interface BeatSem { i: number; conflict: number; curiosity: number; emotion: number; clarity: number; progression: number; repetitiveness: number; escalation: number; motivation: number; why?: string }
 export interface Semantic { beats: BeatSem[]; hook: number; cliffhanger: number; nextEpisode: number; predictability: number; model: string }
 export interface Beat {
-  i: number; semWhy?: string; kind: "dialogue" | "action"; speaker?: string; text: string;
-  start: number; end: number; dims: Dims; attention: number; tags: string[]; notes: string[];
+  i: number; scene: number; semWhy?: string; kind: "dialogue" | "action"; speaker?: string; text: string;
+  start: number; end: number; dims: Dims; attention: number; features: string[]; tags: string[]; reason: string; notes: string[];
 }
 export interface RefHit { id: string; title: string; url: string; tag: string; note: string; status: string; positionNote: string }
 export interface DropOff {
   start: number; end: number; excerpt: string; attention: number; weakDims: string[];
-  pattern: PatternId | null; patternName: string; tags: string[]; reason: string; fix: string;
-  refs: RefHit[]; confidence: "low" | "medium"; beatIdx: number[];
+  pattern: string | null; patternName: string; cause: string; tags: string[]; reason: string; fix: string;
+  refs: RefHit[]; confidence: "low" | "medium"; evidenceLabel: string; beatIdx: number[];
 }
-export interface Finding { pattern: PatternId; text: string }
+export interface Finding { pattern: string; text: string }
+export interface Language { code: "en" | "hi" | "hinglish" | "te" | "ta"; name: string; experimental: boolean; codeSwitching: boolean; note: string }
 export interface Analysis {
   totalSec: number; beats: Beat[]; heat: number[];
   rubricVersion: string; mode: "rules" | "hybrid"; language: Language;
   survival: number[]; swipeRisk: number[]; earlySwipeRisk: number; modeledCompletion: number;
   scores: { retention: number; hook: number; cliffhanger: number; unlock: number };
-  dims: Record<"hook" | "conflict" | "curiosity" | "emotion" | "pace" | "clarity", number>;
-  dropoffs: DropOff[]; findings: Finding[]; confidence: "low"; disclaimer: string; methodNote: string; timing: "estimated";
+  band: "strong" | "workable" | "at risk";
+  dims: Dims;
+  patterns: { id: string; name: string; count: number; total: number; label: string }[];
+  dropoffs: DropOff[]; dropoffCount: number; findings: Finding[]; safety: boolean;
+  confidence: "low"; disclaimer: string; methodNote: string; timing: "estimated";
 }
 
 export const HAZARD = { min: 0.002, max: 0.04, gamma: 1.5 };
 const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
 const words = (t: string) => t.split(/\s+/).filter(Boolean).length;
-const rx = (w: string[]) => new RegExp(`\\b(?:${w.join("|")})`, "gi");
-const count = (r: RegExp, t: string) => (t.match(r) || []).length;
-// Lexicon hits: distinct matches only, capped at 3, and a keyword-stuffed line (4+ matches, over 30% of its words) counts once.
-const hit = (r: RegExp, t: string) => {
-  const m = (t.match(r) || []).map((x) => x.toLowerCase());
-  if (!m.length) return 0;
-  const h = m.length >= 4 && m.length / Math.max(1, words(t)) > 0.3 ? 1 : new Set(m).size;
-  return Math.min(h, 3);
-};
+const rx = (w: string[]) => new RegExp(`\\b(?:${w.join("|")})`, "i");
+const trim25 = (s: string) => { const w = s.split(/\s+/); return w.length <= 25 ? s : w.slice(0, 25).join(" ").replace(/[,;:]$/, "") + "."; };
+const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
-export interface Language { code: "en" | "hi" | "hinglish" | "te" | "ta"; name: string; experimental: boolean; codeSwitching: boolean; note: string }
 const HINGLISH = /\b(?:hai|nahi|nahin|kya|mujhe|tum|aap|kyun|kyu|bhai|yaar|mat|hoon|tha|thi|kuch|abhi|sach|jhooth|maa|papa|didi)\b/gi;
 export function detectLanguage(src: string): Language {
   const c = (r: RegExp) => (src.match(r) || []).length;
-  const dev = c(/[\u0900-\u097F]/g), te = c(/[\u0C00-\u0C7F]/g), ta = c(/[\u0B80-\u0BFF]/g), lat = c(/[A-Za-z]/g);
+  const dev = c(/[ऀ-ॿ]/g), te = c(/[ఀ-౿]/g), ta = c(/[஀-௿]/g), lat = c(/[A-Za-z]/g);
   const tot = dev + te + ta + lat || 1;
   const mk = (code: Language["code"], name: string, cs: boolean, experimental = true): Language => ({ code, name, experimental, codeSwitching: cs,
-    note: experimental ? "Experimental: the offline keyword scorer is English-only, so scores for this language need the semantic (AI) pass and are untested against real audiences." : "Primary tested language." });
+    note: experimental ? "Experimental: the reference library is English and the offline keyword scorer is English-only, so scores for this language need the semantic (AI) pass and are untested against real audiences." : "Primary tested language." });
   if (dev / tot > 0.3) return mk("hi", "Hindi", lat / tot > 0.1);
   if (te / tot > 0.3) return mk("te", "Telugu", lat / tot > 0.1);
   if (ta / tot > 0.3) return mk("ta", "Tamil", lat / tot > 0.1);
-  if (count(HINGLISH, src) >= 3) return mk("hinglish", "Hinglish", true);
+  if ((src.match(HINGLISH) || []).length >= 3) return mk("hinglish", "Hinglish", true);
   return mk("en", "English", false, false);
 }
 
-const CONFLICT = rx(["liar", "lied", "lie\\b", "stop", "how dare", "get out", "hate", "shut up", "loser", "fake", "cheat", "stole", "steal", "fired", "kicked out", "ugly", "humiliat", "mock", "laugh", "threat", "your fault", "blame", "betray", "caught", "expel", "fight", "slap", "shove", "push", "grab", "yell", "slam", "scream", "never", "wrong", "freak", "disgust", "pathetic", "worthless", "don't belong", "insult", "bully", "tease", "embarrass", "ashamed", "stay away"]);
-const HUMIL = rx(["laugh", "mock", "humiliat", "embarrass", "ugly", "freak", "pathetic", "bully", "tease", "ashamed", "worthless", "loser"]);
-const CURIOUS = rx(["secret", "hidden", "nobody knows", "don't tell", "who is", "what if", "wait", "mystery", "envelope", "unknown number", "buzz", "text message", "notification", "you don't know", "what did", "why would", "how did", "he knows", "she knows", "didn't tell", "recording", "locked", "drawer", "password"]);
-const REVEAL = rx(["the truth", "secret", "actually", "i am the", "my real", "billionaire", "i own", "owner", "she's my", "he's my", "my daughter", "my father", "my mother", "all along", "it was me", "i did it", "diagnos", "pregnant", "ceo", "founder", "real name", "adopted"]);
-const EMOTION = rx(["cry", "tears", "sob", "hurt", "heart", "love", "miss you", "afraid", "scared", "alone", "sorry", "please", "proud", "shak", "whisper", "trembl", "hug", "broken", "angry", "furious", "devastat", "lonely", "hope", "forgive", "dying"]);
-const EXPO = rx(["used to", "years ago", "back then", "when i was", "because", "the reason", "my whole life", "long story", "let me explain", "you see", "as you know", "grew up", "growing up"]);
-const FILLER = /\b(?:well|um|uh|anyway|you know|basically|honestly)\b/gi;
-const RESOLVE = /\b(?:the end|everything(?:'s| is) fine|all good now|goodbye|good night|problem solved|happily|it's finally over|all is forgiven)\b/i;
-const GREET = /^(?:hi|hello|hey|good (?:morning|evening)|how are you|welcome)\b/i;
-const MEET = rx(["nice to meet", "new kid", "introduc", "first time", "steps in", "stands up for", "walks over", "meet"]);
-const SEPARATE = rx(["move away", "moving away", "transfer", "break up", "never see", "forbid", "not allowed", "leaving", "taken away", "apart"]);
-const REUNITE = rx(["reunit", "you're back", "came back", "found you", "at last"]);
-const CONFRONT = /\bi (?:want|need|wish)\b|\byou (?:hurt|ruined|lied|made me)\b|\bhow could you\b|\bwhy did you\b|\bi'?m (?:tired of|done)\b|\blook at me\b/i;
+// ---------- beat features (rubric section 10) ----------
+const CONFLICT = rx(["liar", "lied", "lie\\b", "cheat", "stole", "steal", "fake", "loser", "ugly", "pathetic", "worthless", "freak", "humiliat", "mock", "embarrass", "bully", "tease", "blame", "your fault", "betray", "expel", "fight", "slap", "shove", "push", "grab", "slam", "scream", "yell", "threat", "how dare", "get out", "shut up", "hate", "stay away", "stop it", "swap", "knock", "pour", "pulls? (?:a |the )?chair", "falls?\\b", "laugh", "oops", "you're easy", "don't belong", "except people who", "forfeit", "punch", "kick"]);
+const PHYSICAL = rx(["slam", "shove", "push", "slap", "punch", "kick", "fight", "knock", "grab", "falls?\\b"]);
+const HUMIL = rx(["laugh", "mock", "humiliat", "embarrass", "ugly", "freak", "pathetic", "bully", "tease", "worthless", "loser", "oops", "you're easy"]);
+const FRICTION = /\b(?:no|nope|don't|can't|won't|didn't|never|but|why|enough|refuse|wrong|careful|someone|already inside|turns around|footsteps|shadow|watching|followed)\b/i;
+const STRICTQ = rx(["secret", "hidden", "nobody knows", "nobody saw", "don't tell", "who is", "what if", "mystery", "unknown", "voicemail", "you don't know", "what did", "why would", "how did", "he knows", "she knows", "didn't tell", "i know what you did", "recording", "locked", "handwriting", "who put", "already inside"]); // a real open question (not a bare "?")
+const CUTOFF = /[—–]\s*$|\.{3}\s*$|…\s*$/; // a line broken off mid-moment is an unanswered beat
+const OPENASK = /\btell me\b|\bexplain\b|\bwhat (?:happened|now|next)\b/i;
+const QUESTION = rx(["secret", "hidden", "nobody knows", "nobody saw", "don't tell", "who is", "what if", "wait", "mystery", "envelope", "unknown", "voicemail", "you don't know", "what did", "why would", "how did", "he knows", "she knows", "didn't tell", "i know what you did", "recording", "locked", "drawer", "handwriting", "someone", "folded paper", "note\\b", "missing", "who put", "already inside"]);
+const REVEAL = rx(["the truth", "secret", "i am the", "my real", "billionaire", "i own", "owner", "she's my", "he's my", "my daughter", "my father", "my mother", "all along", "it was me", "i did it", "diagnos", "pregnant", "real name", "adopted", "i'm your (?:brother|sister)", "i wrote", "handwriting", "these aren't mine", "i never told", "never said anything", "twin"]);
+const EXPO = rx(["used to", "years ago", "back then", "when i was", "because", "the reason", "my whole life", "long story", "let me explain", "as you know", "grew up", "growing up", "my name is", "i live in", "i like\\b", "every day", "works at", "moved here", "sometimes it rains", "ordinary day", "it takes", "we moved"]);
+const CONFRONT = /\bi (?:want|need|wish)\b|\byou (?:hurt|ruined|lied|made me|said|called|cheated)\b|\bhow could you\b|\bwhy did you\b|\bi'?m (?:tired of|done)\b|\blook at me\b|\bi just wanted\b/i;
+const PAYOFF = rx(["sends? it to the teacher", "face drops", "places the folder", "should be hers", "exposed", "busted", "wins?\\b", "won\\b", "punish", "suspend", "caught cheating", "consequence", "her phone buzzes. her face"]);
+const MORAL = rx(["sorry", "apolog", "forgive", "lesson", "should have", "i was wrong", "friends again", "made peace", "reconcil"]);
+const REACTION = rx(["says nothing", "goes quiet", "hands shake", "face (?:drops|changes)", "stares", "silence", "looks (?:down|away|at)", "freezes", "gasps", "shak", "swallows", "steps back", "sits down", "turns\\b", "whisper"]);
+const REL = rx(["nice to meet", "new kid", "introduc", "first time", "steps in", "stands up for", "kiss", "crush", "reunit", "you're back", "came back", "i'm your (?:brother|sister)", "move away", "moving away", "never see", "forbid", "not allowed", "taken away"]);
+const SEPARATE = rx(["move away", "moving away", "never see", "forbid", "not allowed", "taken away", "break up", "leaving"]);
+const CRISIS = rx(["faint", "hospital", "collapse", "give up", "quit", "forfeit"]);
+const RESOLVE = /\b(?:the end|everything(?:'s| is) fine|all good now|goodbye|good night|see you tomorrow|problem solved|happily|it's finally over|all is forgiven|they wave)\b/i;
+const SAFETY = /\b(?:kill (?:your|my)self|hurt (?:your|my)self|harm (?:your|my)self|end (?:your|my) life|suicid\w*|you should (?:die|disappear)|nobody would miss you|go die|self[- ]harm|cut (?:your|my)self)\b/i;
+export const safetyFlag = (t: string) => SAFETY.test(t);
+
+interface F { conflict: boolean; friction: boolean; question: boolean; reveal: boolean; exposition: boolean; confront: boolean; rel: boolean; separate: boolean; payoff: boolean; moral: boolean; reaction: boolean; physical: boolean; humil: boolean; crisis: boolean }
+const featuresOf = (t: string, kind: "dialogue" | "action"): F => {
+  const conflict = CONFLICT.test(t), confront = kind === "dialogue" && CONFRONT.test(t), reveal = REVEAL.test(t);
+  return {
+    conflict, friction: FRICTION.test(t), question: /\?/.test(t) || QUESTION.test(t) || CUTOFF.test(t.trim()), reveal, confront,
+    exposition: (EXPO.test(t) || (kind === "dialogue" && words(t) > 30)) && !conflict && !confront,
+    rel: REL.test(t), separate: SEPARATE.test(t), payoff: PAYOFF.test(t), moral: MORAL.test(t), reaction: REACTION.test(t),
+    physical: PHYSICAL.test(t), humil: HUMIL.test(t), crisis: CRISIS.test(t),
+  };
+};
+const FNAMES: [keyof F, string][] = [["conflict", "conflict_marker"], ["question", "question_open"], ["reveal", "reveal"], ["exposition", "exposition"], ["confront", "confrontation"], ["rel", "relationship_event"], ["payoff", "payoff"], ["moral", "moral_resolution"], ["reaction", "reaction"]];
 
 // ---------- parsing ----------
-interface Unit { kind: "dialogue" | "action"; speaker?: string; text: string; extra: number }
+interface Unit { kind: "dialogue" | "action"; speaker?: string; text: string; extra: number; scene: number }
 const HEAD = /^(?:int\.|ext\.|int\/ext|cut to|smash cut|fade|scene\b|title:)/i;
 const PAUSE = /^[\[(]\s*(pause|beat|silence)\s*(\d+(?:\.\d+)?)?\s*s?\s*[\])]$/i;
 const DLG = /^([\p{Lu}\p{Lo}][\p{L}\p{M}\p{N}.'-]*(?: [\p{Lu}\p{Lo}][\p{L}\p{M}\p{N}.'-]*)?)\s*(?:\([^)]*\))?\s*[:：]\s*(\S.*)$/u;
-const CAPS = /^[A-Z][A-Z0-9'-]*(?: [A-Z0-9'-]+){0,2}(?: \([^)]*\))?$/;
+const CAPS = /^(?:(?:MR|MRS|MS|DR)\. )?[A-Z][A-Z0-9'-]*(?: [A-Z0-9'-]+){0,2}(?: \([^)]*\))?$/;
 
 export function parseScript(src: string): Unit[] {
   const lines = src.replace(/\r/g, "").split("\n").map((l) => l.trim());
   const units: Unit[] = [];
-  let pad = 0;
+  let pad = 0, scene = 0;
   const push = (kind: Unit["kind"], raw: string, speaker?: string) => {
     let extra = pad; pad = 0;
     const inline = raw.match(/\(\s*(?:pause|beat)\s*\)/gi);
     if (inline) extra += inline.length;
     const text = raw.replace(/\([^)]*\)|\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
-    if (text) units.push({ kind, speaker, text, extra });
-    else pad += extra;
+    if (!text) { pad += extra; return; }
+    if (kind === "action" && words(text) > 30) { // prose paragraphs: two sentences per beat
+      const s = text.split(/(?<=[.!?])\s+/);
+      for (let k = 0; k < s.length; k += 2) units.push({ kind, text: s.slice(k, k + 2).join(" "), extra: k ? 0 : extra, scene });
+    } else units.push({ kind, speaker, text, extra, scene });
   };
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     if (!l) continue;
-    if (HEAD.test(l)) { pad += 1; continue; }
+    if (HEAD.test(l)) { pad += 1; scene++; continue; }
     const p = l.match(PAUSE);
     if (p) { const s = p[2] ? +p[2] : p[1].toLowerCase() === "beat" ? 1 : 1.5; if (units.length) units[units.length - 1].extra += s; else pad += s; continue; }
     const d = l.match(DLG);
@@ -117,111 +136,71 @@ export const unitsToText = (beats: Pick<Beat, "kind" | "speaker" | "text">[]) =>
   beats.map((b) => (b.kind === "dialogue" ? `${b.speaker}: ${b.text}` : b.text)).join("\n");
 
 // ---------- scoring ----------
-interface Raw { conflict: number; humil: number; curious: number; reveal: number; emo: number; expo: number; q: number }
-const rawOf = (t: string): Raw => ({
-  conflict: hit(CONFLICT, t), humil: hit(HUMIL, t), curious: hit(CURIOUS, t), reveal: hit(REVEAL, t),
-  emo: hit(EMOTION, t), expo: hit(EXPO, t), q: Math.min(2, (t.match(/\?/g) || []).length),
-});
-const tokens = (t: string) => new Set((t.toLowerCase().match(/[a-z']{4,}/g) || []));
-const jaccard = (a: Set<string>, b: Set<string>) => {
-  if (!a.size || !b.size) return 0;
-  let n = 0; a.forEach((x) => b.has(x) && n++);
-  return n / (a.size + b.size - n);
-};
-const W = { conflict: 0.28, curiosity: 0.24, emotion: 0.2, pace: 0.16, clarity: 0.12 };
+const WT = {
+  early: { hook: 0.30, conflict: 0.20, curiosity: 0.20, emotion: 0.15, pace: 0.10, clarity: 0.05 },
+  mid: { hook: 0.05, conflict: 0.25, curiosity: 0.25, emotion: 0.20, pace: 0.15, clarity: 0.10 },
+  late: { hook: 0.00, conflict: 0.20, curiosity: 0.30, emotion: 0.25, pace: 0.10, clarity: 0.15 },
+} as const;
+const mult = (p: number) => (p < 0.1 ? 1.1 : p < 0.4 ? 0.95 : p < 0.8 ? 1 : 1.1);
+const STOP = new Set(["INT", "EXT", "DAY", "NIGHT", "MORNING", "EVENING", "NOON", "LATER", "CONT", "THE", "END", "AFTERNOON", "NEXT", "SCHOOL", "HALLWAY", "KITCHEN", "STREET", "CLASSROOM", "LIBRARY", "GYM", "OFFICE", "BUS", "LAB", "HOME", "COURTYARD", "CORRIDOR", "CAFETERIA", "STAIRWELL", "YARD", "EMPTY", "PRINCIPAL"]);
 
 export function analyze(src: string, sem?: Semantic): Analysis {
   const units = parseScript(src);
   if (!units.length) throw new Error("No script content found.");
+  const lang = detectLanguage(src);
 
-  // timeline: dialogue 2.5 words/sec (supplied); action 1.5s + words/4 and pauses/headings are our assumptions
+  // timeline: dialogue 2.5 words/sec (rubric); action 1.5 s + words/4 and pauses/headings are our assumptions
   let t = 0;
   const base = units.map((u, i) => {
-    const w = words(u.text);
-    const dur = (u.kind === "dialogue" ? Math.max(1, w / 2.5) : 1.5 + w / 4) + u.extra;
-    const b = { i, u, w, start: t, end: t + dur, dur };
+    const w = words(u.text), dur = (u.kind === "dialogue" ? Math.max(1, w / 2.5) : 1.5 + w / 4) + u.extra;
+    const b = { i, u, w, start: t, end: t + dur, dur, mid: 0 };
     t += dur; return b;
   });
   const total = t;
-  const pos = (s: number) => s / total;
-  const raws = base.map((b) => rawOf(b.u.text));
-
-  // tags
-  const tags: string[][] = base.map(() => []);
+  base.forEach((b) => (b.mid = (b.start + b.end) / 2 / total));
+  const F = base.map((b) => featuresOf(b.u.text, b.u.kind));
+  const names = new Set<string>([...base.map((b) => b.u.speaker?.toUpperCase()).filter(Boolean) as string[], ...(src.match(/\b[A-Z]{3,}\b/g) || []).filter((x) => !STOP.has(x))]);
   const notes: string[][] = base.map(() => []);
   const findings: Finding[] = [];
-  const adj = base.map(() => ({ conflict: 0, curiosity: 0, emotion: 0, pace: 0, clarity: 0 }));
-  const firstC = raws.findIndex((r) => r.conflict > 0);
-  const firstH = raws.findIndex((r) => r.humil > 0);
-  if (firstH >= 0) tags[firstH].push("first_humiliation");
 
-  // Pattern A
-  if (firstC < 0) findings.push({ pattern: "A", text: "No conflict beat found. " + PATTERNS[0].rule });
-  else if (pos(base[firstC].start) >= 0.15) findings.push({ pattern: "A", text: `First conflict starts at ${base[firstC].start.toFixed(0)}s (${Math.round(pos(base[firstC].start) * 100)}% of runtime); the rule asks for under 15%.` });
-  else {
-    let k = firstC + 1; while (k < raws.length && raws[k].conflict === 0 && raws[k].curious + raws[k].reveal + raws[k].q === 0) k++;
-    const ok = k < raws.length && (raws[k].curious + raws[k].reveal + raws[k].q > 0);
-    if (ok) { adj[firstC].conflict += 10; notes[firstC].push("Pattern A met: early conflict followed by new information (+10 Conflict)."); }
-    else findings.push({ pattern: "A", text: "Early conflict is not followed by new information before the next conflict beat (or the script ends)." });
-  }
-  raws.forEach((r, i) => {
-    if (i > 0 && r.conflict > 0 && raws[i - 1].conflict > 0 && r.curious + r.reveal + r.q === 0) {
-      tags[i].push("repeated_conflict"); adj[i].pace -= 15; notes[i].push("Pattern A: repeated conflict with no new information (-15 Pace).");
-    }
-  });
+  // repeat: this beat and the previous beat are both conflict and add no new fact (rubric 5.2)
+  const newFact = (f: F) => f.reveal || f.question || f.confront || f.payoff || f.moral;
+  const strict = base.map((b, i) => F[i].reveal || F[i].confront || F[i].payoff || F[i].moral || STRICTQ.test(b.u.text)); // new information (a bare "?" does not count)
+  const sceneOf = base.map((b) => b.u.scene), multi = new Set(sceneOf).size > 1;
+  const sceneConflict = new Map<number, boolean>(), sceneNew = new Map<number, boolean>();
+  base.forEach((_, i) => { if (F[i].conflict) sceneConflict.set(sceneOf[i], true); if (strict[i]) sceneNew.set(sceneOf[i], true); });
+  // repeat (rubric 5.2): the same conflict comes back with no new fact. With scene headings, a conflict scene that follows a conflict scene and adds nothing; without them, adjacent beats.
+  const sceneRepeat = (sc: number) => sc > 0 && !!sceneConflict.get(sc) && !!sceneConflict.get(sc - 1) && !sceneNew.get(sc - 1) && !sceneNew.get(sc);
+  const repeatC = F.map((f, i) => (multi ? sceneRepeat(sceneOf[i]) : i > 0 && f.conflict && F[i - 1].conflict && !strict[i]) && !strict[i]);
+  // echo (rubric 5.5 padding or repeated lines): a line that nearly repeats an earlier one
+  const wset = (t: string) => new Set(t.toLowerCase().match(/[\p{L}']+/gu) || []);
+  const echo = base.map((b, i) => { const a = wset(b.u.text); if (!a.size || strict[i]) return false;
+    return base.slice(Math.max(0, i - 10), i).some((p) => { const c = wset(p.u.text); let n = 0; a.forEach((x) => c.has(x) && n++); return n / (a.size + c.size - n) >= 0.6; }); });
+  const repeat = F.map((_, i) => repeatC[i] || echo[i]);
+  // reveal with no earlier hint (rubric section 8): no earlier open question or conflict
+  const noSetup = F.map((f, i) => f.reveal && i > 0 && !F.slice(0, i).some((g) => g.question || g.conflict || g.reveal)); // only the first reveal can lack a setup
 
-  // Pattern B: exposition runs of 8%+ with no conflict/emotion
-  let run: number[] = [];
-  const flushRun = () => {
-    if (run.length && run.reduce((s, i) => s + base[i].dur, 0) / total >= 0.08)
-      run.forEach((i) => { tags[i].push("exposition_backstory"); adj[i].curiosity -= 12; notes[i].push("Pattern B: exposition with no conflict for 8%+ of runtime (-12 Curiosity)."); });
-    run = [];
-  };
-  base.forEach((b, i) => {
-    const r = raws[i];
-    if ((r.expo > 0 || (b.u.kind === "dialogue" && b.w > 24)) && r.conflict === 0 && r.emo === 0) run.push(i); else flushRun();
-  });
-  flushRun();
-  base.forEach((b, i) => {
-    const r = raws[i];
-    if (b.u.kind === "action" && b.dur >= 3 && r.conflict + r.curious + r.emo + r.reveal === 0) { tags[i].push("slow_buildup"); notes[i].push("Quiet setup with no conflict, question or emotion."); }
-    if (r.reveal > 0 && b.u.kind === "dialogue") {
-      tags[i].push("status_reveal");
-      const p = pos((b.start + b.end) / 2), tied = [i, i - 1, i - 2].some((k) => k >= 0 && raws[k].conflict > 0);
-      if (p >= 0.2 && p <= 0.6 && tied) { adj[i].curiosity += 10; adj[i].clarity += 5; notes[i].push("Pattern B met: reveal in the 20-60% window, tied to conflict (+10 Curiosity, +5 Clarity)."); }
-      else if (p < 0.2 || p > 0.6) findings.push({ pattern: "B", text: `A reveal at ${b.start.toFixed(0)}s is outside the 20-60% window (at ${Math.round(p * 100)}%).` });
-    }
-  });
+  // opener for Hook: first sentence of beat 0; extension: if beat 0 is pure action, the first spoken line counts too
+  const first = (t0: string) => t0.split(/(?<=[.!?])\s+/)[0];
+  const openerExpo = F[0].exposition || (!!F[1] && F[1].exposition && base[1].start < 6); // extension: exposition in the opening beats scores in the rubric's 0-39 anchor
 
-  // Pattern C
-  const rel = base.map((b, i) => (count(MEET, b.u.text) ? "meet" : count(SEPARATE, b.u.text) ? "separate" : count(REUNITE, b.u.text) ? "reunite" : ""));
-  rel.forEach((k, i) => { if (k) { tags[i].push("relationship_beat"); adj[i].emotion += 8; adj[i].curiosity += 8; notes[i].push(`Pattern C: relationship beat (${k}) (+8 Emotion, +8 Curiosity).`); } });
-  const kinds = new Set(rel.filter(Boolean));
-  if (kinds.has("meet") && kinds.size < 2) findings.push({ pattern: "C", text: PATTERNS[2].writerReason });
-
-  // Pattern D
-  let confrontFinal = false;
-  base.forEach((b, i) => {
-    if (b.u.kind === "dialogue" && CONFRONT.test(b.u.text)) {
-      tags[i].push("emotional_confrontation");
-      if (pos(b.start) >= 0.6) { confrontFinal = true; adj[i].emotion += 10; notes[i].push("Pattern D met: plain statement of want/hurt in the final 40% (+10 Emotion)."); }
-    }
-  });
-  if (!confrontFinal) findings.push({ pattern: "D", text: PATTERNS[3].writerReason });
-
-  // beat scores
   const beats: Beat[] = base.map((b, i) => {
-    const r = raws[i], t0 = b.u.text, ex = Math.min(3, (t0.match(/!/g) || []).length);
-    const sent = Math.max(1, (t0.match(/[.!?]+/g) || []).length);
-    const overlap = i > 0 ? jaccard(tokens(t0), tokens(base[i - 1].u.text)) : 0;
+    const f = F[i], t0 = b.u.text;
+    const nChars = [...names].filter((n) => new RegExp(`\\b${n}\\b`, "i").test(t0) || b.u.speaker?.toUpperCase() === n).length;
+    // rubric 5.1: beats starting before 3 s are scored on their whole text; later beats on their opening sentence
+    const hookRule = b.start < 3 ? (f.conflict || f.question ? 85 : openerExpo ? 30 : 50) : (featuresOf(first(t0), b.u.kind).conflict ? 85 : 50);
     const d: Dims = {
-      conflict: 30 + 22 * r.conflict + 6 * ex + (b.u.kind === "dialogue" && r.conflict && /\byou\b/i.test(t0) ? 8 : 0),
-      curiosity: 32 + 18 * r.curious + 14 * r.reveal + 8 * r.q,
-      emotion: 30 + 16 * r.emo + (ex ? 6 : 0),
-      pace: 100 - (b.u.kind === "dialogue" ? Math.max(0, b.w - 18) * 3 : Math.max(0, b.dur - 3) * 10) - 5 * count(FILLER, t0) - 5 * r.expo - (overlap > 0.5 ? 30 * overlap : 0),
-      clarity: 92 - Math.max(0, b.w / sent - 14) * 4 - (b.w < 3 ? 10 : 0),
+      hook: hookRule,
+      conflict: (f.conflict ? 85 : f.friction ? 60 : 35) - (repeatC[i] ? 30 : 0),
+      curiosity: f.question ? 85 : f.reveal ? 60 : 45, // extension: a plain reveal scores 60 (the fallback lists only reveal-with-question at 80)
+      emotion: f.confront ? 85 : f.moral ? (F.slice(0, i).some((g) => g.conflict) ? 75 : 50) : f.reaction ? 65 : 45,
+      pace: 85 - 3 * Math.max(0, b.w - 45) - (f.exposition ? 25 : 0) - (echo[i] ? 30 : 0),
+      clarity: 80 - 10 * Math.max(0, nChars - 3) - (noSetup[i] ? 15 : 0), // extension: -15 for a reveal with no earlier hint (rubric 5.6 / test S6)
     };
-    const sb = sem?.beats.find((x) => x.i === i); // semantic features blend 50/50 with the rule features; pattern adjustments still apply after
+    if (f.reveal && f.question) d.curiosity = 80;
+    const late = b.mid >= 0.8 && b.start >= 3;
+    if (late && (f.payoff || f.reveal || f.moral)) { if (d.curiosity >= d.emotion) d.curiosity += 10; else d.emotion += 10; }
+    const sb = sem?.beats.find((x) => x.i === i); // semantic features blend 50/50 with the rule features
     if (sb) {
       d.conflict = 0.5 * d.conflict + 0.5 * sb.conflict + 0.1 * (sb.escalation - 50);
       d.curiosity = 0.5 * d.curiosity + 0.5 * sb.curiosity;
@@ -229,90 +208,147 @@ export function analyze(src: string, sem?: Semantic): Analysis {
       d.clarity = 0.5 * d.clarity + 0.5 * sb.clarity;
       d.pace = d.pace - 0.3 * sb.repetitiveness + 0.1 * (sb.progression - 50);
     }
-    (Object.keys(d) as (keyof Dims)[]).forEach((k) => (d[k] = clamp(d[k] + adj[i][k])));
-    const attention = clamp(d.conflict * W.conflict + d.curiosity * W.curiosity + d.emotion * W.emotion + d.pace * W.pace + d.clarity * W.clarity);
-    return { i, semWhy: sb?.why?.slice(0, 240), kind: b.u.kind, speaker: b.u.speaker, text: t0, start: b.start, end: b.end, dims: d, attention, tags: tags[i], notes: notes[i] };
+    if (sem && b.start < 3) d.hook = 0.5 * d.hook + 0.5 * sem.hook;
+    (Object.keys(d) as (keyof Dims)[]).forEach((k) => (d[k] = clamp(d[k])));
+    const w = b.start < 3 ? WT.early : late ? WT.late : WT.mid;
+    const sum = d.hook * w.hook + d.conflict * w.conflict + d.curiosity * w.curiosity + d.emotion * w.emotion + d.pace * w.pace + d.clarity * w.clarity;
+    // peak-type bonus, capped at +10 (rubric 6)
+    const conflictBefore = F.slice(Math.max(0, i - 2), i + 1).some((g) => g.conflict);
+    const bonus = Math.min(10, Math.max(
+      f.physical && f.conflict ? 10 : 0, f.payoff ? 10 : 0, f.reveal && conflictBefore ? 8 : 0,
+      f.moral && F.slice(0, i).some((g) => g.conflict) ? 6 : 0, f.humil || f.rel ? 4 : 0));
+    if (bonus) notes[i].push(`Peak-type bonus +${bonus}.`);
+    const attention = clamp(sum + bonus);
+    const feats = FNAMES.filter(([k]) => f[k]).map(([, n]) => n);
+    const tags: string[] = [];
+    if (f.reveal) tags.push("status_reveal");
+    if (f.exposition) tags.push("exposition_backstory");
+    if (repeat[i]) tags.push("repeated_conflict");
+    const why = feats.length ? feats.join(", ").replace(/_/g, " ") : "no conflict, question, reveal or reaction";
+    const reason = trim25(sb?.why ? `${sb.why}` : `${i === 0 ? "Opener: " : ""}${why}.${repeat[i] ? " Repeats the previous conflict." : ""}${noSetup[i] ? " Reveal has no earlier hint." : ""}`);
+    return { i, scene: b.u.scene, semWhy: sb?.why?.slice(0, 240), kind: b.u.kind, speaker: b.u.speaker, text: t0, start: b.start, end: b.end, dims: d, attention, features: feats, tags, reason, notes: notes[i] };
   });
 
-  // second-by-second map (beat score at each second, then 3-point smoothing)
+  // second-by-second map (beat score at each second, 3-point smoothing)
   const n = Math.max(1, Math.ceil(total));
   const rawHeat = Array.from({ length: n }, (_, s) => (beats.find((b) => s + 0.5 < b.end) ?? beats[beats.length - 1]).attention);
   const heat = rawHeat.map((_, s) => clamp((rawHeat[Math.max(0, s - 1)] + rawHeat[s] + rawHeat[Math.min(n - 1, s + 1)]) / 3));
-  const mean = (a: number, b: number) => { const sl = heat.slice(Math.max(0, Math.floor(a)), Math.max(Math.floor(a) + 1, Math.ceil(b))); return sl.reduce((x, y) => x + y, 0) / sl.length; };
   const wmean = (f: (b: Beat) => number) => beats.reduce((s, b) => s + f(b) * (b.end - b.start), 0) / total;
 
-  // Hook (first 3s) and Cliffhanger (last 5s)
-  const first = beats.filter((b) => b.start < 3);
-  const hookFeature = Math.max(...first.map((b) => Math.max(b.dims.conflict, b.dims.curiosity))) - (GREET.test(beats[0].text) ? 15 : 0);
-  const hookF = sem ? 0.5 * hookFeature + 0.5 * sem.hook : hookFeature;
-  const hook = clamp(0.5 * mean(0, Math.min(3, total)) + 0.5 * hookF);
-  const last = beats.filter((b) => b.end > total - 5);
-  const lastText = beats[beats.length - 1].text, lastRaw = raws.slice(-last.length);
-  const cliffFeature = 35 + (/[?]$|[—-]$|\.{3}$/.test(lastText.trim()) ? 25 : 0)
-    + (lastRaw.some((r) => r.curious + r.reveal + r.q > 0) ? 20 : 0) + (lastRaw.some((r) => r.conflict > 0) ? 10 : 0)
-    + (rel[rel.length - 1] === "separate" ? 10 : 0) - (RESOLVE.test(last.map((b) => b.text).join(" ")) ? 35 : 0);
-  const cliffF = sem ? 0.5 * cliffFeature + 0.5 * (0.6 * sem.cliffhanger + 0.4 * sem.nextEpisode) : cliffFeature;
-  const cliff = clamp(0.5 * mean(Math.max(0, total - 5), total) + 0.5 * cliffF);
-  const retention = clamp(heat.reduce((s, v) => s + v, 0) / n);
-  const unlock = clamp(sem ? 0.45 * cliff + 0.25 * retention + 0.15 * hook + 0.15 * sem.nextEpisode : 0.5 * cliff + 0.3 * retention + 0.2 * hook);
-  // Modeled survival: per-second abandonment hazard rises as predicted attention falls; first 3 s scaled up when Hook is weak.
-  // Parameters are fixed guesses (uncalibrated) and versioned with RUBRIC_VERSION.
+  // ---------- drop-offs (rubric 7) ----------
+  type Cause = "rule4" | "DZ-A" | "DZ-B" | "repeat" | "nosetup" | "rule2" | "rule1";
+  const causes: { cause: Cause; text: string }[][] = beats.map(() => []);
+  const add = (i: number, cause: Cause, text: string) => causes[i].push({ cause, text });
+  beats.forEach((b, i) => {
+    const prev = i >= 2 ? beats.slice(i - 2, i).map((x) => x.attention) : [], p = base[i].mid, f = F[i];
+    const near = (k: number) => !!F[k] && (F[k].conflict || F[k].question || F[k].reveal);
+    const sagOk = p >= 0.1 && p < 0.4 && (near(i - 1) || near(i) || near(i + 1)); // a neighbouring beat with conflict or a question keeps an exchange alive // 10-40%: a sag is normal unless there is also no conflict, question or stakes
+    if (!sagOk && b.attention * mult(p) < 50) add(i, "rule1", `score ${b.attention} x position ${mult(p)} is below 50`);
+    if (prev.length && b.attention <= prev.reduce((a, c) => a + c, 0) / prev.length - 15) add(i, "rule2", "score is 15+ points below the previous two beats");
+    if (repeat[i]) add(i, "repeat", "repeats earlier material with nothing new");
+    if (noSetup[i]) add(i, "nosetup", "reveal with no earlier hint");
+  });
+  // DZ-B: 15%+ of runtime with no new fact, reveal, conflict, question or reaction
+  const live = (f: F) => newFact(f) || f.conflict || f.reaction;
+  for (let i = 0; i < beats.length;) {
+    if (live(F[i])) { i++; continue; }
+    let j = i; while (j < beats.length && !live(F[j])) j++;
+    const len = beats[j - 1].end - beats[i].start;
+    if (len / total >= 0.15) for (let k = i; k < j; k++) add(k, "DZ-B", `${Math.round(len)}s with no new fact or reaction`);
+    i = j;
+  }
+  // DZ-A: exposition-only opening that runs past 10% of runtime
+  { let j = 0; while (j < beats.length && base[j].start < 0.3 * total && !F[j].conflict && !F[j].question && !F[j].reveal && !F[j].confront) j++; // the 3-30% window
+    if (j > 0 && (openerExpo || F.slice(0, j).some((f) => f.exposition)) && beats[j - 1].end / total > 0.1) for (let k = 0; k < j; k++) add(k, "DZ-A", "opening is exposition with no conflict or question"); }
+  // rule 4: nothing pays off in the last 20% (an unanswered high-stakes question in the final beat counts, per test-scripts.md section 4)
+  const lastIdx = beats.map((b, i) => (base[i].mid >= 0.8 ? i : -1)).filter((i) => i >= 0);
+  const li = beats.length - 1, endsOpen = (F[li].question || OPENASK.test(beats[li].text)) && !F[li].moral && !F[li].payoff && !RESOLVE.test(beats[li].text);
+  if (beats.length > 2 && lastIdx.length && !lastIdx.some((i) => F[i].payoff || F[i].reveal || F[i].moral) && !endsOpen) add(li, "rule4", "no payoff, reveal or moral resolution in the last 20%");
+
+  const PRI: Cause[] = ["rule4", "DZ-A", "DZ-B", "repeat", "nosetup", "rule2", "rule1"];
+  const primary = causes.map((c) => PRI.find((p) => c.some((x) => x.cause === p)));
+  const groups: number[][] = []; // contiguous beats with the same primary cause (repeats split at scene changes)
+  beats.forEach((_, i) => { const c = primary[i]; if (!c) return; const g = groups[groups.length - 1], pi = g && g[g.length - 1];
+    g && pi === i - 1 && primary[pi] === c && !(c === "repeat" && sceneOf[pi] !== sceneOf[i]) ? g.push(i) : groups.push([i]); });
+
+  const dimName = { conflict: "Conflict", curiosity: "Curiosity", emotion: "Emotion", pace: "Pace", clarity: "Clarity" } as const;
+  const patFor: Record<Cause, [string, string]> = { rule4: ["PAT-01", "Late payoff"], "DZ-A": ["DZ-A", "Early sag"], "DZ-B": ["DZ-B", "Long flat run"], repeat: ["PAT-05", "Conflict peak"], nosetup: ["PAT-02", "Mid-story reveal"], rule2: ["DZ-A", "Early sag"], rule1: ["DZ-A", "Early sag"] };
+  const HINT: Record<Cause, string> = { rule4: "payoff reveal moral resolution late", "DZ-A": "sag exposition backstory flat early", "DZ-B": "sag dead zone flat", repeat: "humiliation repeated bully", nosetup: "reveal hidden secret", rule2: "sag", rule1: "sag" };
+  const nTotal = REFS.length;
+  const dropoffs: DropOff[] = groups.map((g) => {
+    const bs = g.map((i) => beats[i]), dur = bs.reduce((s, b) => s + b.end - b.start, 0);
+    const cause = primary[g[0]]!;
+    const dm = (k: keyof typeof dimName) => bs.reduce((s, b) => s + b.dims[k] * (b.end - b.start), 0) / dur;
+    const weak = (Object.keys(dimName) as (keyof typeof dimName)[]).sort((a, b) => dm(a) - dm(b)).filter((k) => dm(k) < 50).slice(0, 2);
+    const [pid, pname] = patFor[cause], pc = countOf(pid);
+    const a0 = g[0], a1 = g[g.length - 1], secs = Math.round(bs[bs.length - 1].end - bs[0].start);
+    const att = clamp(bs.reduce((s, b) => s + b.attention * (b.end - b.start), 0) / dur);
+    const text: Record<Cause, [string, string]> = {
+      rule4: [`Nothing pays off in the final 20%. ${countOf("PAT-01").count} of ${nTotal} library videos end on a reveal, payoff or moral beat.`, "Add a payoff, reveal or moral beat in the last 20% that answers an earlier question."],
+      "DZ-A": [`Beats ${a0}-${a1} explain background with no one pushing back. ${countOf("DZ-A").count} of ${nTotal} library videos sag early, so add a question or a stake here.`, "Start on the conflict and fold the background into dialogue."],
+      "DZ-B": [`About ${secs} seconds pass with no new fact or reaction. Cut a line or add a beat.`, "Cut 20-30% of these beats or add a question."],
+      repeat: [`Beats ${a0}-${a1} repeat an earlier conflict and add no new fact. Replace them with a reaction or a hint.`, "Replace the repeat with a reaction or a hint."],
+      nosetup: [`The reveal in beat ${a0} has no earlier hint. Plant the question around 40% so the reveal has something to answer.`, "Add an earlier hint at about 40% of runtime."],
+      rule2: [`Beat ${a0} drops 15+ points below the beats before it (${att}/100).`, "Add a new fact, reaction or open question here."],
+      rule1: [p0(bs) ? `The first 3 seconds are setup. In L5 and L10 the first beat is a conflict. Open on the moment.` : `${att}/100 at ${mmss(bs[0].start)}${weak.length ? ": weak " + weak.map((k) => `${dimName[k]} ${Math.round(dm(k))}`).join(", ") : ""}. Add conflict, a question or stakes.`, p0(bs) ? "Start on the conflict and fold the background into dialogue." : "Add exactly one new fact, reaction, confrontation line or open question."],
+    };
+    function p0(x: Beat[]) { return x[0].i === 0 && cause === "rule1" && base[0].mid < 0.1; }
+    const refs = retrieve(`${HINT[cause]} ${bs.map((b) => b.text).join(" ")}`, 3).map((p) => ({
+      id: p.ref, title: REFS.find((r) => r.id === p.ref)!.title, url: watchUrl(p.ref, p.tSec), tag: p.tag, note: p.note, status: "observed (real Most Replayed curve)",
+      positionNote: `at ${p.pos}% of runtime (about ${mmss(p.tSec)}), replay height ${p.h}/100`,
+    }));
+    return {
+      start: bs[0].start, end: bs[bs.length - 1].end, excerpt: bs.map((b) => (b.speaker ? `${b.speaker}: ` : "") + b.text).join(" / ").slice(0, 220),
+      attention: att, weakDims: weak.map((k) => dimName[k]), pattern: pid, patternName: pname, cause, tags: bs.flatMap((b) => b.tags).filter((x, i, a) => a.indexOf(x) === i),
+      reason: trim25(text[cause][0]) + (bs.find((b) => b.semWhy) ? ` Model note: ${trim25(bs.find((b) => b.semWhy)!.semWhy!)}` : ""), fix: text[cause][1],
+      refs, confidence: pc.label.startsWith("strong") || pc.label.startsWith("moderate") ? "medium" : "low", evidenceLabel: `${pid}: ${pc.count} of ${pc.total} library videos, ${pc.label}`, beatIdx: g,
+    };
+  });
+  const dropoffCount = dropoffs.length;
+  dropoffs.sort((a, b) => a.attention - b.attention);
+
+  // ---------- script-level scores ----------
+  const retention = clamp(wmean((b) => b.attention) - 4 * dropoffCount); // rubric 7: time-weighted mean minus 4 per drop-off
+  const hookRaw = beats[0].dims.hook;
+  const hook = clamp(hookRaw);
+  const L = beats[li], lf = F[li];
+  const resolves = (lf.moral || lf.payoff || RESOLVE.test(L.text)) && !lf.question && !OPENASK.test(L.text);
+  const cliffRule = (L.dims.curiosity + L.dims.conflict) / 2 - (resolves ? 15 : 0) + (lf.separate ? 5 : 0);
+  const cliffhanger = clamp(sem ? 0.5 * cliffRule + 0.5 * (0.6 * sem.cliffhanger + 0.4 * sem.nextEpisode) : cliffRule);
+  const unlock = clamp(sem ? 0.45 * cliffhanger + 0.25 * retention + 0.15 * hook + 0.15 * sem.nextEpisode : 0.5 * cliffhanger + 0.3 * retention + 0.2 * hook);
+  // Modeled survival: per-second abandonment hazard rises as predicted attention falls (uncalibrated; constants in HAZARD).
   let S = 1;
   const hz = heat.map((v, s) => Math.min(0.5, (HAZARD.min + (HAZARD.max - HAZARD.min) * Math.pow(1 - v / 100, HAZARD.gamma)) * (s < 3 ? 1 + (1 - hook / 100) : 1)));
   const survival = hz.map((h) => { S *= 1 - h; return Math.round(S * 1000) / 10; });
   const early = Math.round((1 - survival[Math.min(2, n - 1)] / 100) * 1000) / 10;
 
-  // drop-offs (rules from swipe-pattern-logic.md section 5)
-  const DEAD = ["exposition_backstory", "repeated_conflict", "slow_buildup"];
-  const PEAK = ["first_humiliation", "relationship_beat", "status_reveal", "emotional_confrontation", "payoff"];
-  const why: string[][] = beats.map(() => []);
-  beats.forEach((b, i) => {
-    const prev = beats.slice(Math.max(0, i - 2), i).map((x) => x.attention);
-    if (b.attention < 50) why[i].push(`score ${b.attention} is below 50`);
-    else if (prev.length && b.attention <= prev.reduce((a, c) => a + c, 0) / prev.length - 15) why[i].push("score is 15+ points below the previous two beats");
-    const dz = b.tags.filter((x) => DEAD.includes(x)); if (dz.length) why[i].push(`dead-zone tag ${dz.join(", ")}`);
+  // ---------- patterns shown + findings ----------
+  const inRange = (a: number, b: number) => (i: number) => base[i].mid >= a && base[i].mid < b;
+  const shown = new Set<string>();
+  beats.forEach((_, i) => {
+    const f = F[i];
+    if (base[i].mid >= 0.8 && (f.payoff || f.reveal || f.moral)) shown.add("PAT-01");
+    if (f.reveal && inRange(0.2, 0.8)(i)) shown.add("PAT-02");
+    if (f.rel) shown.add("PAT-03");
+    if (f.confront) shown.add("PAT-04");
+    if (f.humil || f.physical) shown.add("PAT-05");
+    if (base[i].mid >= 0.05 && base[i].mid <= 0.2 && (f.conflict || f.reveal || f.question)) shown.add("PAT-06");
+    if (f.crisis && base[i].mid >= 0.6 && base[i].mid <= 0.8) shown.add("PAT-07");
   });
-  const isPeak = (b: Beat) => b.tags.some((x) => PEAK.includes(x)) || Math.max(b.dims.conflict, b.dims.curiosity, b.dims.emotion) >= 60; // proxy: keyword tagger is thin
-  for (let i = 0; i < beats.length;) {
-    if (isPeak(beats[i])) { i++; continue; }
-    let j = i; while (j < beats.length && !isPeak(beats[j])) j++;
-    const len = beats[j - 1].end - beats[i].start;
-    if (len / total >= 0.08) for (let k = i; k < j; k++) why[k].push(`${Math.round((len / total) * 100)}% of runtime (${len.toFixed(0)}s) with no peak-type beat`);
-    i = j;
-  }
-  const groups: number[][] = [];
-  beats.forEach((_, i) => { if (why[i].length) { const g = groups[groups.length - 1]; g && g[g.length - 1] === i - 1 ? g.push(i) : groups.push([i]); } });
+  const patterns = patternCounts().filter((p) => shown.has(p.id)).map((p) => ({ id: p.id, name: p.name, count: p.count, total: p.total, label: p.label }));
+  base.forEach((b, i) => { if (noSetup[i]) findings.push({ pattern: "PAT-02", text: `The reveal at ${mmss(b.start)} has no earlier hint or conflict to set it up.` }); });
+  const totalWords = base.reduce((s, b) => s + b.w, 0);
+  if (totalWords < 30) findings.push({ pattern: "INFO", text: `Very short script (${totalWords} words, about ${Math.round(total)}s): scores are unreliable. Aim for 100+ words.` });
+  if (total > 150) findings.push({ pattern: "INFO", text: `This runs about ${Math.round(total)}s. The rubric targets 1-2 minute episodes.` });
+  const safety = safetyFlag(src);
+  if (safety) findings.push({ pattern: "SAFETY", text: "This script contains a self-harm theme. It was scored, but AI rewrites are blocked for it and any rewrite needs a human, with no graphic or glorified treatment." });
+  if (!sem && lang.experimental) findings.push({ pattern: "INFO", text: lang.note });
 
-  const dimName = { conflict: "Conflict", curiosity: "Curiosity", emotion: "Emotion", pace: "Pace", clarity: "Clarity" } as const;
-  const patOfDim = { conflict: "A", curiosity: "B", emotion: "D", pace: "A", clarity: "B" } as const;
-  const dropoffs: DropOff[] = groups.map((g) => {
-    const bs = g.map((i) => beats[i]), dur = bs.reduce((s, b) => s + b.end - b.start, 0);
-    const dm = (k: keyof Dims) => bs.reduce((s, b) => s + b.dims[k] * (b.end - b.start), 0) / dur;
-    const keys = (Object.keys(dimName) as (keyof Dims)[]).sort((a, b) => dm(a) - dm(b));
-    const weak = keys.filter((k) => dm(k) < 50).slice(0, 2);
-    const tg = [...new Set(bs.flatMap((b) => b.tags.filter((x) => DEAD.includes(x))))];
-    const pattern: PatternId = tg.includes("repeated_conflict") ? "A" : tg.length ? "B" : patOfDim[weak[0] ?? keys[0]];
-    const HINT = { conflict: "conflict humiliation", curiosity: "reveal secret", emotion: "confrontation", pace: "repeated slow", clarity: "exposition backstory" };
-    const ev = retrieve(`${tg.join(" ")} ${weak.map((k) => HINT[k]).join(" ")} ${bs.map((b) => b.text).join(" ")}`, pattern);
-    const pat = PATTERNS.find((p) => p.id === pattern)!;
-    const att = clamp(bs.reduce((s, b) => s + b.attention * (b.end - b.start), 0) / dur);
-    const reasons = [...new Set(g.flatMap((i) => why[i]))];
-    return {
-      start: bs[0].start, end: bs[bs.length - 1].end, excerpt: bs.map((b) => (b.speaker ? `${b.speaker}: ` : "") + b.text).join(" / ").slice(0, 220),
-      attention: att, weakDims: weak.map((k) => dimName[k]), pattern, patternName: pat.name, tags: tg,
-      reason: `Predicted ${att}/100. ${weak.length ? "Weak: " + weak.map((k) => `${dimName[k]} ${Math.round(dm(k))}`).join(", ") + ". " : ""}Flagged because ${reasons.join("; ")}.${bs.find((b) => b.semWhy)?.semWhy ? " Model note: " + bs.find((b) => b.semWhy)!.semWhy : ""}`,
-      fix: pat.writerReason,
-      refs: ev.map((e) => ({ id: e.ref, title: REFS.find((r) => r.id === e.ref)!.title, url: watchUrl(e.ref), tag: e.tag, note: e.note, status: e.status, positionNote: "position % not yet recorded in the library" })),
-      confidence: confidenceOf(ev), beatIdx: g,
-    };
-  }).sort((a, b) => a.attention - b.attention).slice(0, 5);
-
-  if (!sem && detectLanguage(src).experimental) findings.push({ pattern: "A", text: detectLanguage(src).note });
   return {
-    totalSec: total, beats, heat, rubricVersion: RUBRIC_VERSION, mode: sem ? "hybrid" : "rules", language: detectLanguage(src),
+    totalSec: total, beats, heat, rubricVersion: RUBRIC_VERSION, mode: sem ? "hybrid" : "rules", language: lang,
     survival, swipeRisk: hz.map((h) => Math.round(h * 1000) / 10), earlySwipeRisk: early, modeledCompletion: survival[n - 1],
-    scores: { retention, hook, cliffhanger: cliff, unlock },
+    scores: { retention, hook, cliffhanger, unlock }, band: retention >= 80 ? "strong" : retention >= 60 ? "workable" : "at risk",
     dims: { hook, conflict: clamp(wmean((b) => b.dims.conflict)), curiosity: clamp(wmean((b) => b.dims.curiosity)), emotion: clamp(wmean((b) => b.dims.emotion)), pace: clamp(wmean((b) => b.dims.pace)), clarity: clamp(wmean((b) => b.dims.clarity)) },
-    dropoffs, findings, confidence: "low", disclaimer: DISCLAIMER, methodNote: METHOD_NOTE, timing: "estimated",
+    patterns, dropoffs: dropoffs.slice(0, 5), dropoffCount, findings, safety, confidence: "low", disclaimer: DISCLAIMER, methodNote: METHOD_NOTE, timing: "estimated",
   };
 }

@@ -20,7 +20,7 @@ test("strong script beats weak script on hook, retention, cliffhanger", () => {
 test("weak script has drop-offs with reasons, pattern and refs that exist", () => {
   const a = analyze(WEAK);
   assert.ok(a.dropoffs.length > 0);
-  a.dropoffs.forEach((d) => { assert.ok(d.reason && d.fix && d.pattern); d.refs.forEach((r) => assert.match(r.url, /youtube\.com\/watch\?v=[\w-]{11}$/)); });
+  a.dropoffs.forEach((d) => { assert.ok(d.reason && d.fix && d.pattern); d.refs.forEach((r) => assert.match(r.url, /youtube\.com\/watch\?v=[\w-]{11}(&t=\d+s)?$/)); });
 });
 test("rule-based rewrite re-scores with the same scorer", async () => {
   const r = await rewrite(WEAK, "rules");

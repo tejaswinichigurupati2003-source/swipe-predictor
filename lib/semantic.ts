@@ -33,7 +33,7 @@ export async function extractSemantic(src: string, order: Provider[] = ["gemini"
   const hit = have.map((p) => cache.get(keyOf(src, modelOf(p)))).find(Boolean);
   if (hit) return { sem: hit, info: { status: "cached", model: hit.model } };
   try {
-    const r = await askJson(buildPrompt(src), { order: have, deadlineMs: 30_000 });
+    const r = await askJson(buildPrompt(src), { order: have, deadlineMs: 30_000, temperature: 0 });
     const o = Schema.parse(parseJson(r.text));
     const count = parseScript(src).length;
     const sem: Semantic = { ...o, beats: o.beats.filter((b) => b.i >= 0 && b.i < count), model: r.model }; // unknown beat indices dropped; missing beats fall back to rule features

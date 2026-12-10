@@ -6,7 +6,7 @@ import type { RewriteResult } from "../lib/rewrite.ts";
 import { DISCLAIMER } from "../lib/score.ts";
 import { applyEdits } from "../lib/edits.ts";
 import { OPS, OP_LABEL, type Op } from "../lib/whatif.ts";
-import { EVIDENCE, PATTERNS, REFS, patternStats, watchUrl } from "../lib/library.ts";
+import { REFS, PEAKS, patternCounts, tagStats, decileBaseline, watchUrl } from "../lib/library.ts";
 import { STRONG, WEAK, LANG } from "../lib/samples.ts";
 import type { VideoMeta } from "../lib/youtube.ts";
 import { SEEDS, SEGMENTS, TRIGGERS, GUARDRAILS, scoreFit, type Candidate, type Person } from "../lib/gtm.ts";
@@ -89,9 +89,9 @@ function DropCard({ d, open, onOpen }: { d: DropOff; open: boolean; onOpen: () =
     <p style={{ margin: 0 }}>{d.reason}</p>
     <p style={{ margin: "6px 0 0" }}><b>Try:</b> {d.fix}</p>
     {open && <div style={{ marginTop: 10, borderTop: "1px solid var(--line)", paddingTop: 8 }}>
-      <b>Evidence drawer</b> <small>(closest recorded observations from the verified library, ranked by BM25)</small>
+      <b>Evidence drawer</b> <small>({d.evidenceLabel}). Closest recorded peaks from the 10-video library, ranked by BM25; links open at that moment.</small>
       {d.refs.length ? <table><tbody>{d.refs.map((r, i) => <tr key={i}><td><a href={r.url} target="_blank" rel="noreferrer">{r.id}: {r.title}</a></td><td>{r.tag} ({r.status})</td><td>{r.note}<br /><small>{r.positionNote}</small></td></tr>)}</tbody></table> : <p>No matching recorded observation. This flag rests on the rule only.</p>}
-      <small>Limits: replay peaks show what viewers rewatch, not where they leave; sags are inferred, not measured. The library is a 5-graph draft read by hand in 9-19 minute videos versus a 1-2 minute script (relative-position proxy). Timestamps in the sources were not recorded.</small>
+      <small>Limits: replay peaks show what viewers rewatch, not where they leave; sags are inferred, not measured. The library is 10 long-form videos (9-19 min) versus a 1-2 minute script, so patterns are matched by relative position, and 10 videos is a small sample.</small>
     </div>}
   </div>;
 }
@@ -262,23 +262,23 @@ export default function Page() {
 
       {tab === "Reference Library" && <>
         <h1>Reference Library</h1>
-        <div className="note">Draft v0.1 from the supplied file: 9 English-language scripted school dramas (target 10-12; no Indian-language or true micro-drama references yet). Only L1-L5 have a confirmed Most Replayed graph; only L4 and L5 are fully tagged. Evidence types kept apart: <b>replay proxy</b> (hand-read graph), <b>public engagement</b> (views, comments, from the YouTube Data API), <b>human annotation</b> (peak/sag tags). No actual audience retention and no AI-derived annotations are stored. Pattern evidence is edited in <code>lib/library.ts</code>.</div>
+        <div className="note">10 English scripted teen / school dramas (Dhar Mann, MSA, Paradigm Showdown) with real <b>Most Replayed</b> curves read from the YouTube player on 10 Dec 2026 (library.json); peaks were tagged by hand from the dialogue. Evidence types kept apart: <b>replay proxy</b> (the curve; replay is not exit), <b>public engagement</b> (views, from the file or the YouTube Data API), <b>human annotation</b> (peak tags). No actual audience retention and no AI-derived annotations are stored. The library is long-form (9-19 min) while target scripts are 1-2 min, so patterns apply by relative position. No Indian-language or true micro-drama references yet.</div>
         <div className="card"><h3>Add by URL or refresh metadata</h3>
           <textarea style={{ minHeight: 70 }} value={urlText} onChange={(e) => setUrlText(e.target.value)} placeholder="Paste YouTube links or video IDs, one per line" aria-label="YouTube links" />
           <div className="row"><button className="btn" disabled={busy || !urlText.trim()} onClick={() => yt(urlText.split(/[\s,]+/).filter(Boolean), "add")}>Add by URL</button>
             <button className="btn sec" disabled={busy} onClick={() => yt([...REFS.map((r) => r.videoId), ...userRefs.map((r) => r.id)], "refresh")}>Refresh metadata for all</button></div>
           <small>Official YouTube Data API, public video-level fields only (title, channel, length, views, comment count, language). No comments, no commenter data. Added references are saved in this browser and have <b>no pattern annotations</b>, so they are never cited as evidence until someone records peaks and sags for them.{ytNote ? " " + ytNote : ""}</small></div>
-        <table><thead><tr><th>ID</th><th>Video</th><th>Views</th><th>Comments</th><th>Length</th><th>Graph</th><th>Tagged</th></tr></thead><tbody>
-          {REFS.map((r) => { const f = fresh[r.videoId]; return <tr key={r.id}><td>{r.id}</td><td><a href={watchUrl(r.id)} target="_blank" rel="noreferrer">{f?.title ?? r.title}</a><br /><small>{f?.channel ?? r.channel}{f ? " · refreshed " + f.retrievedAt.slice(0, 10) : " · from file, 10 Dec 2026"}</small></td><td>{f ? f.views.toLocaleString() : r.views}</td><td>{f ? (f.comments ?? "off").toLocaleString() : r.comments}</td><td>{f?.duration ?? r.length}</td><td>{r.graphChecked ? "checked" : "not checked"}</td><td>{r.tagged}</td></tr>; })}</tbody></table>
+        <table><thead><tr><th>ID</th><th>Video</th><th>Views</th><th>Length</th><th>Peaks</th><th>Highest peak</th></tr></thead><tbody>
+          {REFS.map((r) => { const f = fresh[r.videoId], top = [...r.peaks].sort((x, y) => y.h - x.h)[0]; return <tr key={r.id}><td>{r.id}</td><td><a href={watchUrl(r.id)} target="_blank" rel="noreferrer">{f?.title ?? r.title}</a><br /><small>{f?.channel ?? r.channel}{f ? " · refreshed " + f.retrievedAt.slice(0, 10) : " · from file, 10 Dec 2026"}</small></td><td>{(f ? f.views : r.views).toLocaleString()}</td><td>{f?.duration ?? r.length}</td><td>{r.peaks.length}</td><td><a href={watchUrl(r.id, top.tSec)} target="_blank" rel="noreferrer">{top.pos}% (~{Math.floor(top.tSec / 60)}:{String(top.tSec % 60).padStart(2, "0")})</a> {top.tag.replace(/_/g, " ")}</td></tr>; })}</tbody></table>
         {userRefs.length > 0 && <><h2>Added references (metadata only)</h2><table><thead><tr><th>Video</th><th>Views</th><th>Comments</th><th>Length</th><th>Language</th><th></th></tr></thead><tbody>
           {userRefs.map((m) => <tr key={m.id}><td><a href={"https://www.youtube.com/watch?v=" + m.id} target="_blank" rel="noreferrer">{m.title}</a><br /><small>{m.channel} · retrieved {m.retrievedAt.slice(0, 10)}</small>{m.shortForm && <><br /><small className="down">Under 60 s: Most Replayed is not shown on Shorts.</small></>}</td><td>{m.views.toLocaleString()}</td><td>{m.comments === null ? "off" : m.comments.toLocaleString()}</td><td>{m.duration}</td><td>{m.language ?? "not set"}</td><td><button className="btn sec" onClick={() => saveRefs(userRefs.filter((x) => x.id !== m.id), fresh)}>Remove</button></td></tr>)}</tbody></table></>}
       </>}
 
       {tab === "Pattern Explorer" && <>
-        <h1>Pattern Explorer</h1><div className="note">Counts are computed from the recorded observations. They are small and observational, from 5 hand-read graphs, so they describe coverage and do not show frequency or cause.</div>
-        {PATTERNS.map((p) => { const st = patternStats().find((s) => s.id === p.id)!; return <div className="card" key={p.id}><h3>Pattern {p.id}: {p.name}</h3><p><b>Rule:</b> {p.rule}</p><p><b>Score effect:</b> {p.effect}</p>
-          <p><span className="tag">{st.observations} observations</span><span className="tag">{st.distinctRefs} of {st.eligible} graph-checked videos ({st.coveragePct}%)</span><span className="tag">{st.observed} observed</span><span className="tag low">{st.hypotheses} hypotheses</span><span className="tag">library total {st.libraryTotal}</span></p>
-          <table><tbody>{EVIDENCE.filter((e) => e.pattern === p.id).map((e, i) => <tr key={i}><td><a href={watchUrl(e.ref)} target="_blank" rel="noreferrer">{e.ref}</a></td><td>{e.tag} ({e.kind})</td><td>{e.status}</td><td>{e.note}</td></tr>)}</tbody></table></div>; })}
+        <h1>Pattern Explorer</h1><div className="note">Every count is computed by code from library.json: {REFS.length} videos, {PEAKS.length} tagged peaks. Small, observational and mostly three channels, so these describe the library and do not show cause. Replay is not exit, and values near the floor mean "no replay above baseline", not zero attention.</div>
+        <div className="card"><h3>Expected replay by position in the episode</h3><p><small>Average replay per decile of runtime (each video normalised to its own peak, opening spike removed). Lowest at 20-40%, highest in the last 20%.</small></p><div className="row">{decileBaseline().map((v, i) => <span className="tag" key={i}>{i * 10}-{i * 10 + 10}%: {v}</span>)}</div></div>
+        {patternCounts().map((x) => <div className="card" key={x.id}><h3>{x.id}: {x.name}</h3><p><b>Rule:</b> {x.rule}</p><p><span className="tag">{x.count} of {x.total} library videos</span><span className={"tag " + (x.label.startsWith("weak") ? "low" : "")}>{x.label}</span></p><p><small>{x.videos.map((v) => <a key={v} href={watchUrl(v)} target="_blank" rel="noreferrer" style={{ marginRight: 8 }}>{v}</a>)}</small></p></div>)}
+        <div className="card"><h3>Peak types by average replay height</h3><table><thead><tr><th>Tag</th><th>Peaks</th><th>Videos</th><th>Avg height</th></tr></thead><tbody>{tagStats().map((x) => <tr key={x.tag}><td>{x.tag.replace(/_/g, " ")}</td><td>{x.peaks}</td><td>{x.videos}</td><td>{x.avgHeight}{x.peaks === 1 ? " (single peak, not a rule)" : ""}</td></tr>)}</tbody></table></div>
       </>}
 
       {tab === "Market Intelligence" && <>

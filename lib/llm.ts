@@ -13,7 +13,7 @@ async function post(url: string, headers: Record<string, string>, body: unknown,
   return r.json();
 }
 
-export interface AskOpts { order?: Provider[]; deadlineMs?: number; exclude?: Provider[] }
+export interface AskOpts { order?: Provider[]; deadlineMs?: number; exclude?: Provider[]; temperature?: number }
 // One attempt per provider, then fall through to the next; stops when the deadline is spent (keeps us inside serverless limits).
 export async function askJson(prompt: string, o: AskOpts = {}): Promise<{ text: string; provider: Provider; model: string }> {
   const end = Date.now() + (o.deadlineMs ?? 40_000), errs: string[] = [];
@@ -26,16 +26,16 @@ export async function askJson(prompt: string, o: AskOpts = {}): Promise<{ text: 
     try {
       if (p === "gemini") {
         const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${modelOf(p)}:generateContent`, { "x-goog-api-key": e.GEMINI_API_KEY! },
-          { contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.2 } }, ms);
+          { contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: o.temperature ?? 0.2, ...(/flash/i.test(modelOf(p)) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }, ms); // flash models: no hidden thinking time, keeps calls inside the serverless limit
         return { text: j.candidates[0].content.parts[0].text, provider: p, model: modelOf(p) };
       }
       if (p === "anthropic") {
         const j = await post("https://api.anthropic.com/v1/messages", { "x-api-key": e.ANTHROPIC_API_KEY!, "anthropic-version": "2023-06-01" },
-          { model: modelOf(p), max_tokens: 4000, messages: [{ role: "user", content: prompt }] }, ms);
+          { model: modelOf(p), max_tokens: 4000, temperature: o.temperature ?? 0.2, messages: [{ role: "user", content: prompt }] }, ms);
         return { text: j.content[0].text, provider: p, model: modelOf(p) };
       }
       const j = await post("https://openrouter.ai/api/v1/chat/completions", { authorization: `Bearer ${e.OPENROUTER_API_KEY}` },
-        { model: modelOf(p), messages: [{ role: "user", content: prompt }] }, ms);
+        { model: modelOf(p), temperature: o.temperature ?? 0.2, messages: [{ role: "user", content: prompt }] }, ms);
       return { text: j.choices[0].message.content, provider: p, model: modelOf(p) };
     } catch (err) { errs.push(`${p}: ${(err as Error).message}`); }
   }
