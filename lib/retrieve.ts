@@ -1,14 +1,17 @@
 // BM25 over the recorded peaks in lib/library.json (note + tag + title). Returns the closest REAL recorded peaks, each with its timestamp.
-import { PEAKS, REFS, type Peak } from "./library.ts";
+import { PEAKS, REFS, TE_PEAKS, TE_REFS, type Peak } from "./library.ts";
 
 const tok = (s: string) => (s.toLowerCase().match(/[a-z]{3,}/g) || []);
-const docs = PEAKS.map((p) => ({ p, t: tok(`${p.tag.replace(/_/g, " ")} ${p.note} ${REFS.find((r) => r.id === p.ref)!.title}`) }));
-const avg = docs.reduce((s, d) => s + d.t.length, 0) / docs.length;
-const df = new Map<string, number>();
-docs.forEach((d) => new Set(d.t).forEach((w) => df.set(w, (df.get(w) || 0) + 1)));
+const index = (peaks: Peak[], refs: typeof REFS) => {
+  const docs = peaks.map((p) => ({ p, t: tok(`${p.tag.replace(/_/g, " ")} ${p.note} ${refs.find((r) => r.id === p.ref)!.title}`) }));
+  const df = new Map<string, number>();
+  docs.forEach((d) => new Set(d.t).forEach((w) => df.set(w, (df.get(w) || 0) + 1)));
+  return { docs, df, avg: docs.reduce((s, d) => s + d.t.length, 0) / docs.length };
+};
+const IDX = { en: index(PEAKS, REFS), te: index(TE_PEAKS, TE_REFS) }; // the two libraries are searched separately
 
-export function retrieve(query: string, k = 3): Peak[] {
-  const q = new Set(tok(query)), N = docs.length;
+export function retrieve(query: string, k = 3, lib: "en" | "te" = "en"): Peak[] {
+  const { docs, df, avg } = IDX[lib], q = new Set(tok(query)), N = docs.length;
   return docs.map((d) => {
     let s = 0;
     for (const w of q) {

@@ -2,9 +2,9 @@
 import { useEffect, useRef } from "react";
 
 // Original ASCII field: a living "attention curve" drawn in characters, with drop-off dips and a cursor-driven glow.
-// Palette is limited to the design's #52a8ff, #62c073 and #ededed. Purely decorative; the numbers in the app come from the scorer.
+// Palette matches the app theme: muted blue, soft green and pale slate. Purely decorative; the numbers in the app come from the scorer.
 const RAMP = " .,:;i1tfLCG08@";
-const SHADES = [[40, 40, 40], [70, 90, 110], [82, 168, 255], [237, 237, 237]] as const;
+const SHADES = [[48, 60, 76], [78, 100, 130], [110, 168, 254], [215, 222, 232]] as const;
 
 export default function AsciiHero({ children }: { children: React.ReactNode }) {
   const wrap = useRef<HTMLDivElement>(null), cv = useRef<HTMLCanvasElement>(null);
@@ -36,7 +36,7 @@ export default function AsciiHero({ children }: { children: React.ReactNode }) {
           const i = Math.floor(v * (RAMP.length - 1)); if (!i) continue;
           const lvl = d >= 0 && d < 1.2 ? 3 : v > 0.62 ? 2 : v > 0.25 ? 1 : 0, c = SHADES[lvl];
           const peak = d >= 0 && d < 1.2 && x % 37 === 0; // occasional positive marker
-          ctx.fillStyle = peak ? "rgb(98,192,115)" : `rgb(${c[0]},${c[1]},${c[2]})`;
+          ctx.fillStyle = peak ? "rgb(95,191,154)" : `rgb(${c[0]},${c[1]},${c[2]})`;
           ctx.fillText(RAMP[i], x * cw, y * ch);
         }
       }
