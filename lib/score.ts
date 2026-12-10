@@ -1,16 +1,20 @@
 // Deterministic attention estimator. Same script in => same numbers out. No model calls here.
 // Patterns A-D and the drop-off rules come from swipe-pattern-logic.md; weights, lexicons and
 // durations other than 2.5 words/sec are OUR assumptions (the "main scoring design" file was not supplied).
-import { PATTERNS, EVIDENCE, REFS, confidenceOf, watchUrl, type PatternId } from "./library.ts";
+import { PATTERNS, REFS, confidenceOf, watchUrl, type PatternId } from "./library.ts";
+import { retrieve } from "./retrieve.ts";
 
+export const RUBRIC_VERSION = "2.0";
 export const DISCLAIMER =
   "Attention scores are AI-generated estimates based on script characteristics and reference evidence. They are not measured audience retention or guaranteed viewer behaviour.";
 export const METHOD_NOTE =
   "The base estimator is a deterministic rule-based scorer (keyword and structure features, timing from word counts). AI is used only to draft rewrites, which are re-scored by this same scorer.";
 
 export interface Dims { conflict: number; curiosity: number; emotion: number; pace: number; clarity: number }
+export interface BeatSem { i: number; conflict: number; curiosity: number; emotion: number; clarity: number; progression: number; repetitiveness: number; escalation: number; motivation: number; why?: string }
+export interface Semantic { beats: BeatSem[]; hook: number; cliffhanger: number; nextEpisode: number; predictability: number; model: string }
 export interface Beat {
-  i: number; kind: "dialogue" | "action"; speaker?: string; text: string;
+  i: number; semWhy?: string; kind: "dialogue" | "action"; speaker?: string; text: string;
   start: number; end: number; dims: Dims; attention: number; tags: string[]; notes: string[];
 }
 export interface RefHit { id: string; title: string; url: string; tag: string; note: string; status: string; positionNote: string }
@@ -22,15 +26,40 @@ export interface DropOff {
 export interface Finding { pattern: PatternId; text: string }
 export interface Analysis {
   totalSec: number; beats: Beat[]; heat: number[];
+  rubricVersion: string; mode: "rules" | "hybrid"; language: Language;
+  survival: number[]; swipeRisk: number[]; earlySwipeRisk: number; modeledCompletion: number;
   scores: { retention: number; hook: number; cliffhanger: number; unlock: number };
   dims: Record<"hook" | "conflict" | "curiosity" | "emotion" | "pace" | "clarity", number>;
   dropoffs: DropOff[]; findings: Finding[]; confidence: "low"; disclaimer: string; methodNote: string; timing: "estimated";
 }
 
+export const HAZARD = { min: 0.002, max: 0.04, gamma: 1.5 };
 const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
 const words = (t: string) => t.split(/\s+/).filter(Boolean).length;
 const rx = (w: string[]) => new RegExp(`\\b(?:${w.join("|")})`, "gi");
 const count = (r: RegExp, t: string) => (t.match(r) || []).length;
+// Lexicon hits: distinct matches only, capped at 3, and a keyword-stuffed line (4+ matches, over 30% of its words) counts once.
+const hit = (r: RegExp, t: string) => {
+  const m = (t.match(r) || []).map((x) => x.toLowerCase());
+  if (!m.length) return 0;
+  const h = m.length >= 4 && m.length / Math.max(1, words(t)) > 0.3 ? 1 : new Set(m).size;
+  return Math.min(h, 3);
+};
+
+export interface Language { code: "en" | "hi" | "hinglish" | "te" | "ta"; name: string; experimental: boolean; codeSwitching: boolean; note: string }
+const HINGLISH = /\b(?:hai|nahi|nahin|kya|mujhe|tum|aap|kyun|kyu|bhai|yaar|mat|hoon|tha|thi|kuch|abhi|sach|jhooth|maa|papa|didi)\b/gi;
+export function detectLanguage(src: string): Language {
+  const c = (r: RegExp) => (src.match(r) || []).length;
+  const dev = c(/[\u0900-\u097F]/g), te = c(/[\u0C00-\u0C7F]/g), ta = c(/[\u0B80-\u0BFF]/g), lat = c(/[A-Za-z]/g);
+  const tot = dev + te + ta + lat || 1;
+  const mk = (code: Language["code"], name: string, cs: boolean, experimental = true): Language => ({ code, name, experimental, codeSwitching: cs,
+    note: experimental ? "Experimental: the offline keyword scorer is English-only, so scores for this language need the semantic (AI) pass and are untested against real audiences." : "Primary tested language." });
+  if (dev / tot > 0.3) return mk("hi", "Hindi", lat / tot > 0.1);
+  if (te / tot > 0.3) return mk("te", "Telugu", lat / tot > 0.1);
+  if (ta / tot > 0.3) return mk("ta", "Tamil", lat / tot > 0.1);
+  if (count(HINGLISH, src) >= 3) return mk("hinglish", "Hinglish", true);
+  return mk("en", "English", false, false);
+}
 
 const CONFLICT = rx(["liar", "lied", "lie\\b", "stop", "how dare", "get out", "hate", "shut up", "loser", "fake", "cheat", "stole", "steal", "fired", "kicked out", "ugly", "humiliat", "mock", "laugh", "threat", "your fault", "blame", "betray", "caught", "expel", "fight", "slap", "shove", "push", "grab", "yell", "slam", "scream", "never", "wrong", "freak", "disgust", "pathetic", "worthless", "don't belong", "insult", "bully", "tease", "embarrass", "ashamed", "stay away"]);
 const HUMIL = rx(["laugh", "mock", "humiliat", "embarrass", "ugly", "freak", "pathetic", "bully", "tease", "ashamed", "worthless", "loser"]);
@@ -50,7 +79,7 @@ const CONFRONT = /\bi (?:want|need|wish)\b|\byou (?:hurt|ruined|lied|made me)\b|
 interface Unit { kind: "dialogue" | "action"; speaker?: string; text: string; extra: number }
 const HEAD = /^(?:int\.|ext\.|int\/ext|cut to|smash cut|fade|scene\b|title:)/i;
 const PAUSE = /^[\[(]\s*(pause|beat|silence)\s*(\d+(?:\.\d+)?)?\s*s?\s*[\])]$/i;
-const DLG = /^([A-Z][A-Za-z0-9.'-]*(?: [A-Z][A-Za-z0-9.'-]*)?)\s*(?:\([^)]*\))?\s*:\s*(\S.*)$/;
+const DLG = /^([\p{Lu}\p{Lo}][\p{L}\p{M}\p{N}.'-]*(?: [\p{Lu}\p{Lo}][\p{L}\p{M}\p{N}.'-]*)?)\s*(?:\([^)]*\))?\s*[:：]\s*(\S.*)$/u;
 const CAPS = /^[A-Z][A-Z0-9'-]*(?: [A-Z0-9'-]+){0,2}(?: \([^)]*\))?$/;
 
 export function parseScript(src: string): Unit[] {
@@ -90,8 +119,8 @@ export const unitsToText = (beats: Pick<Beat, "kind" | "speaker" | "text">[]) =>
 // ---------- scoring ----------
 interface Raw { conflict: number; humil: number; curious: number; reveal: number; emo: number; expo: number; q: number }
 const rawOf = (t: string): Raw => ({
-  conflict: count(CONFLICT, t), humil: count(HUMIL, t), curious: count(CURIOUS, t), reveal: count(REVEAL, t),
-  emo: count(EMOTION, t), expo: count(EXPO, t), q: Math.min(2, (t.match(/\?/g) || []).length),
+  conflict: hit(CONFLICT, t), humil: hit(HUMIL, t), curious: hit(CURIOUS, t), reveal: hit(REVEAL, t),
+  emo: hit(EMOTION, t), expo: hit(EXPO, t), q: Math.min(2, (t.match(/\?/g) || []).length),
 });
 const tokens = (t: string) => new Set((t.toLowerCase().match(/[a-z']{4,}/g) || []));
 const jaccard = (a: Set<string>, b: Set<string>) => {
@@ -101,7 +130,7 @@ const jaccard = (a: Set<string>, b: Set<string>) => {
 };
 const W = { conflict: 0.28, curiosity: 0.24, emotion: 0.2, pace: 0.16, clarity: 0.12 };
 
-export function analyze(src: string): Analysis {
+export function analyze(src: string, sem?: Semantic): Analysis {
   const units = parseScript(src);
   if (!units.length) throw new Error("No script content found.");
 
@@ -192,9 +221,17 @@ export function analyze(src: string): Analysis {
       pace: 100 - (b.u.kind === "dialogue" ? Math.max(0, b.w - 18) * 3 : Math.max(0, b.dur - 3) * 10) - 5 * count(FILLER, t0) - 5 * r.expo - (overlap > 0.5 ? 30 * overlap : 0),
       clarity: 92 - Math.max(0, b.w / sent - 14) * 4 - (b.w < 3 ? 10 : 0),
     };
+    const sb = sem?.beats.find((x) => x.i === i); // semantic features blend 50/50 with the rule features; pattern adjustments still apply after
+    if (sb) {
+      d.conflict = 0.5 * d.conflict + 0.5 * sb.conflict + 0.1 * (sb.escalation - 50);
+      d.curiosity = 0.5 * d.curiosity + 0.5 * sb.curiosity;
+      d.emotion = 0.5 * d.emotion + 0.5 * sb.emotion;
+      d.clarity = 0.5 * d.clarity + 0.5 * sb.clarity;
+      d.pace = d.pace - 0.3 * sb.repetitiveness + 0.1 * (sb.progression - 50);
+    }
     (Object.keys(d) as (keyof Dims)[]).forEach((k) => (d[k] = clamp(d[k] + adj[i][k])));
     const attention = clamp(d.conflict * W.conflict + d.curiosity * W.curiosity + d.emotion * W.emotion + d.pace * W.pace + d.clarity * W.clarity);
-    return { i, kind: b.u.kind, speaker: b.u.speaker, text: t0, start: b.start, end: b.end, dims: d, attention, tags: tags[i], notes: notes[i] };
+    return { i, semWhy: sb?.why?.slice(0, 240), kind: b.u.kind, speaker: b.u.speaker, text: t0, start: b.start, end: b.end, dims: d, attention, tags: tags[i], notes: notes[i] };
   });
 
   // second-by-second map (beat score at each second, then 3-point smoothing)
@@ -207,15 +244,23 @@ export function analyze(src: string): Analysis {
   // Hook (first 3s) and Cliffhanger (last 5s)
   const first = beats.filter((b) => b.start < 3);
   const hookFeature = Math.max(...first.map((b) => Math.max(b.dims.conflict, b.dims.curiosity))) - (GREET.test(beats[0].text) ? 15 : 0);
-  const hook = clamp(0.5 * mean(0, Math.min(3, total)) + 0.5 * hookFeature);
+  const hookF = sem ? 0.5 * hookFeature + 0.5 * sem.hook : hookFeature;
+  const hook = clamp(0.5 * mean(0, Math.min(3, total)) + 0.5 * hookF);
   const last = beats.filter((b) => b.end > total - 5);
   const lastText = beats[beats.length - 1].text, lastRaw = raws.slice(-last.length);
   const cliffFeature = 35 + (/[?]$|[—-]$|\.{3}$/.test(lastText.trim()) ? 25 : 0)
     + (lastRaw.some((r) => r.curious + r.reveal + r.q > 0) ? 20 : 0) + (lastRaw.some((r) => r.conflict > 0) ? 10 : 0)
     + (rel[rel.length - 1] === "separate" ? 10 : 0) - (RESOLVE.test(last.map((b) => b.text).join(" ")) ? 35 : 0);
-  const cliff = clamp(0.5 * mean(Math.max(0, total - 5), total) + 0.5 * cliffFeature);
+  const cliffF = sem ? 0.5 * cliffFeature + 0.5 * (0.6 * sem.cliffhanger + 0.4 * sem.nextEpisode) : cliffFeature;
+  const cliff = clamp(0.5 * mean(Math.max(0, total - 5), total) + 0.5 * cliffF);
   const retention = clamp(heat.reduce((s, v) => s + v, 0) / n);
-  const unlock = clamp(0.5 * cliff + 0.3 * retention + 0.2 * hook);
+  const unlock = clamp(sem ? 0.45 * cliff + 0.25 * retention + 0.15 * hook + 0.15 * sem.nextEpisode : 0.5 * cliff + 0.3 * retention + 0.2 * hook);
+  // Modeled survival: per-second abandonment hazard rises as predicted attention falls; first 3 s scaled up when Hook is weak.
+  // Parameters are fixed guesses (uncalibrated) and versioned with RUBRIC_VERSION.
+  let S = 1;
+  const hz = heat.map((v, s) => Math.min(0.5, (HAZARD.min + (HAZARD.max - HAZARD.min) * Math.pow(1 - v / 100, HAZARD.gamma)) * (s < 3 ? 1 + (1 - hook / 100) : 1)));
+  const survival = hz.map((h) => { S *= 1 - h; return Math.round(S * 1000) / 10; });
+  const early = Math.round((1 - survival[Math.min(2, n - 1)] / 100) * 1000) / 10;
 
   // drop-offs (rules from swipe-pattern-logic.md section 5)
   const DEAD = ["exposition_backstory", "repeated_conflict", "slow_buildup"];
@@ -247,22 +292,25 @@ export function analyze(src: string): Analysis {
     const weak = keys.filter((k) => dm(k) < 50).slice(0, 2);
     const tg = [...new Set(bs.flatMap((b) => b.tags.filter((x) => DEAD.includes(x))))];
     const pattern: PatternId = tg.includes("repeated_conflict") ? "A" : tg.length ? "B" : patOfDim[weak[0] ?? keys[0]];
-    const ev = EVIDENCE.filter((e) => e.pattern === pattern).sort((a, b) => (+(tg.includes(b.tag)) - +(tg.includes(a.tag))) || (+(b.kind === "sag") - +(a.kind === "sag"))).slice(0, 3);
+    const HINT = { conflict: "conflict humiliation", curiosity: "reveal secret", emotion: "confrontation", pace: "repeated slow", clarity: "exposition backstory" };
+    const ev = retrieve(`${tg.join(" ")} ${weak.map((k) => HINT[k]).join(" ")} ${bs.map((b) => b.text).join(" ")}`, pattern);
     const pat = PATTERNS.find((p) => p.id === pattern)!;
     const att = clamp(bs.reduce((s, b) => s + b.attention * (b.end - b.start), 0) / dur);
     const reasons = [...new Set(g.flatMap((i) => why[i]))];
     return {
       start: bs[0].start, end: bs[bs.length - 1].end, excerpt: bs.map((b) => (b.speaker ? `${b.speaker}: ` : "") + b.text).join(" / ").slice(0, 220),
       attention: att, weakDims: weak.map((k) => dimName[k]), pattern, patternName: pat.name, tags: tg,
-      reason: `Predicted ${att}/100. ${weak.length ? "Weak: " + weak.map((k) => `${dimName[k]} ${Math.round(dm(k))}`).join(", ") + ". " : ""}Flagged because ${reasons.join("; ")}.`,
+      reason: `Predicted ${att}/100. ${weak.length ? "Weak: " + weak.map((k) => `${dimName[k]} ${Math.round(dm(k))}`).join(", ") + ". " : ""}Flagged because ${reasons.join("; ")}.${bs.find((b) => b.semWhy)?.semWhy ? " Model note: " + bs.find((b) => b.semWhy)!.semWhy : ""}`,
       fix: pat.writerReason,
       refs: ev.map((e) => ({ id: e.ref, title: REFS.find((r) => r.id === e.ref)!.title, url: watchUrl(e.ref), tag: e.tag, note: e.note, status: e.status, positionNote: "position % not yet recorded in the library" })),
       confidence: confidenceOf(ev), beatIdx: g,
     };
   }).sort((a, b) => a.attention - b.attention).slice(0, 5);
 
+  if (!sem && detectLanguage(src).experimental) findings.push({ pattern: "A", text: detectLanguage(src).note });
   return {
-    totalSec: total, beats, heat,
+    totalSec: total, beats, heat, rubricVersion: RUBRIC_VERSION, mode: sem ? "hybrid" : "rules", language: detectLanguage(src),
+    survival, swipeRisk: hz.map((h) => Math.round(h * 1000) / 10), earlySwipeRisk: early, modeledCompletion: survival[n - 1],
     scores: { retention, hook, cliffhanger: cliff, unlock },
     dims: { hook, conflict: clamp(wmean((b) => b.dims.conflict)), curiosity: clamp(wmean((b) => b.dims.curiosity)), emotion: clamp(wmean((b) => b.dims.emotion)), pace: clamp(wmean((b) => b.dims.pace)), clarity: clamp(wmean((b) => b.dims.clarity)) },
     dropoffs, findings, confidence: "low", disclaimer: DISCLAIMER, methodNote: METHOD_NOTE, timing: "estimated",
