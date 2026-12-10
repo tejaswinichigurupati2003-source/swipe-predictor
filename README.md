@@ -53,3 +53,6 @@ Reference Library (10 videos, link to each highest peak), add-by-URL and metadat
 
 ## Env vars
 GEMINI_API_KEY/GEMINI_MODEL, OPENROUTER_API_KEY/OPENROUTER_MODEL, ANTHROPIC_API_KEY/ANTHROPIC_MODEL (optional; Gemini, then OpenRouter, then Anthropic), YOUTUBE_API_KEY, LANGSEARCH_API_KEY, HUNTER_API_KEY. Flash-class Gemini calls run with a zero thinking budget to stay inside the serverless limit (a rewrite call took over 25 s without it, 14-17 s with it). Lint is not configured.
+
+## Pages and fonts
+`/` is the landing page (ASCII hero, how it works, evidence summary); `/dashboard` is the app with a text-only left sidebar. Headings use the stack `"Queens", "Playfair Display", Georgia` (see `--serif` in `app/globals.css`). Queens (Kilotype), A2 Aveny-T, Calibre and Sueca are the commercial faces used by Les Echos Week-End and are not bundled; Playfair Display is the free stand-in. If you license Queens, add an `@font-face` named "Queens" and it takes over without other changes.
