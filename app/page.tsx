@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import AsciiHero from "./AsciiHero.tsx";
 import { Area, AreaChart, CartesianGrid, Legend, Line, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Analysis, DropOff } from "../lib/score.ts";
 import type { RewriteResult } from "../lib/rewrite.ts";
@@ -15,7 +16,7 @@ import { parseRetentionCsv, validate, SYNTHETIC_FIXTURE_CSV, type Prediction, ty
 const TABS = ["Script Analyzer", "Rewrite Studio", "Opening A/B", "Series", "Validate", "Reference Library", "Pattern Explorer", "Market Intelligence", "Integrations"] as const;
 type Tab = (typeof TABS)[number];
 const ICONS: Record<string, string> = { "Script Analyzer": "📝", "Rewrite Studio": "✏️", "Opening A/B": "🎬", Series: "📺", Validate: "📏", "Reference Library": "📼", "Pattern Explorer": "🧭", "Market Intelligence": "🎯", Integrations: "🔌" };
-const col = (v: number) => `hsl(${15 + (v / 100) * 155} 62% ${52 - Math.abs(v - 50) * 0.1}%)`; // low = warm, high = teal
+const col = (v: number) => `hsl(210 ${v}% ${14 + v * 0.42}%)`; // low = dark grey, high = accent blue
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 type Sem = { status: string; model?: string; error?: string };
 type A = Analysis & { semantic?: Sem };
@@ -30,7 +31,7 @@ async function call<T>(url: string, body?: unknown): Promise<T> {
 function Disclaimer() { return <div className="note"><b>Predicted, not measured.</b> {DISCLAIMER} Survival and swipe-risk figures are modeled from those estimates with fixed, uncalibrated parameters.</div>; }
 
 function Strip({ a, onPick }: { a: Analysis; onPick?: (s: number) => void }) {
-  return <div className="strip" role="img" aria-label="Predicted attention per second, warm is low, teal is high">
+  return <div className="strip" role="img" aria-label="Predicted attention per second, dark is low, blue is high">
     {a.heat.map((v, s) => <i key={s} style={{ background: col(v) }} title={`${mmss(s)} predicted ${v}/100 (estimated timing)`} onClick={() => onPick?.(s)} />)}
   </div>;
 }
@@ -39,13 +40,13 @@ function Chart({ a, onPick }: { a: Analysis; onPick?: (s: number) => void }) {
   const data = a.heat.map((v, s) => ({ s, v, surv: a.survival[s], risk: a.swipeRisk[s] }));
   return <div style={{ height: 230 }}><ResponsiveContainer>
     <AreaChart data={data} onClick={(e) => { const l = (e as { activeLabel?: number | string } | null)?.activeLabel; if (l !== undefined) onPick?.(Number(l)); }}>
-      <CartesianGrid stroke="#0002" vertical={false} />
+      <CartesianGrid stroke="rgba(255,255,255,0.08)" vertical={false} />
       <XAxis dataKey="s" tickFormatter={mmss} /><YAxis domain={[0, 100]} width={30} />
       <Tooltip formatter={(v, n) => [n === "risk" ? `${v}% per second` : `${v}/100`, n === "v" ? "Local attention (predicted)" : n === "surv" ? "Modeled survival (uncalibrated)" : "Swipe hazard (modeled)"]} labelFormatter={(s) => `${mmss(Number(s))} (estimated time)`} />
       <Legend formatter={(n) => (n === "v" ? "Local attention (predicted)" : "Modeled survival (cumulative, uncalibrated)")} />
-      {a.dropoffs.map((d, i) => <ReferenceArea key={i} x1={Math.floor(d.start)} x2={Math.ceil(d.end)} fill="#b4300c" fillOpacity={0.15} />)}
-      <Area dataKey="v" stroke="#0f5d57" fill="#0f5d57" fillOpacity={0.2} isAnimationActive />
-      <Line dataKey="surv" stroke="#111" strokeDasharray="5 3" dot={false} isAnimationActive />
+      {a.dropoffs.map((d, i) => <ReferenceArea key={i} x1={Math.floor(d.start)} x2={Math.ceil(d.end)} fill="#ededed" fillOpacity={0.1} />)}
+      <Area dataKey="v" stroke="#52a8ff" fill="#52a8ff" fillOpacity={0.18} isAnimationActive />
+      <Line dataKey="surv" stroke="#ededed" strokeDasharray="5 3" dot={false} isAnimationActive />
     </AreaChart></ResponsiveContainer></div>;
 }
 
@@ -166,18 +167,22 @@ export default function Page() {
   const doValidate = (text: string, synthetic: boolean) => { try { setErr(""); const p = parseRetentionCsv(text); const s = snaps[snapIdx]; if (!s) throw new Error("Save a prediction snapshot first (Script Analyzer > Save prediction)."); setVrep({ r: validate(s, p.points), warnings: p.warnings, synthetic }); } catch (e) { setVrep(undefined); setErr((e as Error).message); } };
 
   return <>
-    <div className="bar"><div><span className="logo">☼</span><span>Swipe Predictor</span></div><div><span>{clock[0]}</span><span>{clock[1]}</span></div></div>
+    <div className="bar"><div><span className="logo" aria-hidden>◢</span><span>Swipe Predictor</span></div><div><span>{clock[0]}</span><span>{clock[1]}</span></div></div>
     <nav className="dock" aria-label="Sections">{TABS.map((t) => <button key={t} className={t === tab ? "on" : ""} onClick={() => loadTab(t)}><i aria-hidden>{ICONS[t]}</i>{t}</button>)}</nav>
     <main>
       {err && <p className="err">{err}</p>}
 
       {tab === "Script Analyzer" && <>
-        <h1>See where viewers may swipe, before you shoot.</h1>
-        <p className="lead">Predict → Explain → Improve → Publish → Measure → Calibrate. Paste a 1-2 minute script in English, Hindi, Hinglish, Telugu or Tamil (non-English is experimental). Built for Magicroll AI, Quest 02.</p>
+        <AsciiHero>
+          <div className="tagline">Magicroll AI · Quest 02 · Predicted, not measured</div>
+          <h1>See where viewers may swipe, before you shoot.</h1>
+          <p className="lead">Paste a 1-2 minute script in English, Hindi, Hinglish, Telugu or Tamil (non-English is experimental). Get a predicted attention heatmap, drop-offs with evidence, and rewrites you can test.</p>
+          <button className="btn" onClick={() => document.getElementById("script-input")?.scrollIntoView({ behavior: "smooth", block: "center" })}>Predict attention <span aria-hidden>↗</span></button>
+        </AsciiHero>
         <Disclaimer />
         <div className="row"><button className="btn sec" onClick={() => setScript(STRONG)}>Sample: strong</button><button className="btn sec" onClick={() => setScript(WEAK)}>Sample: weak</button>
           {(["hinglish", "hi", "te", "ta"] as const).map((k) => <button key={k} className="btn sec" onClick={() => setScript(LANG[k])}>Sample: {k}</button>)}</div>
-        <textarea value={script} onChange={(e) => setScript(e.target.value)} aria-label="Script" />
+        <textarea id="script-input" value={script} onChange={(e) => setScript(e.target.value)} aria-label="Script" />
         <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> I consent to sending this script to the configured AI provider (Gemini or OpenRouter, then Anthropic) for the semantic pass and rewrites.</label>
         <div className="row"><button className="btn" disabled={busy || !script.trim()} onClick={analyze}>{busy ? "Analyzing…" : "Predict attention"}</button><small>Scripts are processed in memory and never stored. {sem}</small></div>
         {a && <>
@@ -185,7 +190,7 @@ export default function Page() {
           <div className="row"><span className="tag">{a.mode === "hybrid" ? "hybrid: semantic + rules" : "rules only"}</span><span className={`tag ${a.language.experimental ? "low" : ""}`}>{a.language.name}{a.language.codeSwitching ? " + code-switching" : ""}{a.language.experimental ? " (experimental)" : ""}</span><span className="tag">rubric v{a.rubricVersion}</span></div>
           <Scores a={a} />
           <div className="card"><Chart a={a} onPick={(s) => { const i = a.dropoffs.findIndex((d) => s >= d.start && s <= d.end); if (i >= 0) setOpen(i); }} /><Strip a={a} onPick={(s) => { const i = a.dropoffs.findIndex((d) => s >= d.start && s <= d.end); if (i >= 0) setOpen(i); }} />
-            <small>Teal area = local attention at each second. Dashed line = modeled cumulative survival (fixed parameters, uncalibrated). Shaded bands are likely drop-offs; click inside one to open its evidence.</small></div>
+            <small>Blue area = local attention at each second. Dashed line = modeled cumulative survival (fixed parameters, uncalibrated). Shaded bands are likely drop-offs; click inside one to open its evidence.</small></div>
           <h2>Likely drop-off moments</h2>
           {a.dropoffs.length === 0 && <p>No beat met the drop-off rules. That is a prediction from the rules, not proof viewers will stay.</p>}
           {a.dropoffs.map((d, i) => <DropCard key={i} d={d} open={open === i} onOpen={() => setOpen(open === i ? -1 : i)} />)}
@@ -293,18 +298,18 @@ export default function Page() {
           <p style={{ margin: "2px 0" }}><small>Reported: {l.reported}</small></p>
           <p style={{ margin: "2px 0" }}><small>{f.reasons.join(" · ") || "No confirmed fit facts."} <b>Unknown:</b> {f.unknown.join(", ") || "none"}.</small></p>
           <div className="row"><button className="btn sec" disabled={busy} onClick={() => gtmSearch(l.name + " official website", (c) => setFound((x) => ({ ...x, [l.name]: c.slice(0, 4) })))}>Find website</button>
-            <input value={d} placeholder="domain, e.g. example.com" onChange={(e) => setDomains((x) => ({ ...x, [l.name]: e.target.value.trim().toLowerCase() }))} style={{ font: "inherit", padding: 5, border: "1px solid #000", borderRadius: 4 }} aria-label={"Domain for " + l.name} />
+            <input value={d} placeholder="domain, e.g. example.com" onChange={(e) => setDomains((x) => ({ ...x, [l.name]: e.target.value.trim().toLowerCase() }))} style={{ font: "inherit", padding: 5, border: "1px solid var(--ring)", borderRadius: 4 }} aria-label={"Domain for " + l.name} />
             <button className="btn" disabled={busy || !d} onClick={() => findPeople(d)}>Find contacts</button></div>
           {found[l.name] && <div className="row">{found[l.name].map((c) => <button key={c.url} className="btn sec" title={c.url} onClick={() => setDomains((x) => ({ ...x, [l.name]: c.host }))}>{c.host}</button>)}<small>Pick the right site; verify it before use.</small></div>}
           {ppl && (ppl.length ? <table><tbody>{ppl.map((p) => <tr key={p.email}><td>{p.name}</td><td>{p.position}</td><td>{p.email}</td><td>{p.confidence}% match</td></tr>)}</tbody></table> : <p><small>No matching senior-role contacts found at {d}.</small></p>)}
         </div>; })}
         <h2>Discover more</h2>
-        <div className="row"><input value={query} onChange={(e) => setQuery(e.target.value)} style={{ font: "inherit", padding: 6, border: "1px solid #000", borderRadius: 4, minWidth: 280 }} aria-label="Search" />
+        <div className="row"><input value={query} onChange={(e) => setQuery(e.target.value)} style={{ font: "inherit", padding: 6, border: "1px solid var(--ring)", borderRadius: 4, minWidth: 280 }} aria-label="Search" />
           <button className="btn" disabled={busy || query.trim().length < 3} onClick={() => gtmSearch(query, setDisc)}>Search the web</button></div>
         <div className="row">{["vertical drama studio writers room hiring", "microdrama studio Los Angeles series slate", "vertical series production company New York"].map((q) => <button key={q} className="btn sec" onClick={() => { setQuery(q); gtmSearch(q, setDisc); }}>{q}</button>)}</div>
         {disc && (disc.length ? disc.map((c) => <div className="card" key={c.url}><h3><a href={c.url} target="_blank" rel="noreferrer">{c.name}</a> <span className="tag">{c.kind}</span><span className="tag medium">heuristic fit {c.score}/100</span></h3>
           <p style={{ margin: "2px 0" }}><small>{c.snippet}</small></p><p style={{ margin: "2px 0" }}><small>{c.reasons.join(" · ") || "No fit signals found in the snippet."} <b>Unknown:</b> {c.unknown.join(", ")}.</small></p>
-          {c.kind === "company?" && <div className="row"><input value={domains[c.host] ?? c.host} onChange={(e) => setDomains((x) => ({ ...x, [c.host]: e.target.value.trim().toLowerCase() }))} style={{ font: "inherit", padding: 5, border: "1px solid #000", borderRadius: 4 }} aria-label={"Domain for " + c.host} /><button className="btn" disabled={busy} onClick={() => findPeople(domains[c.host] ?? c.host)}>Find contacts</button></div>}
+          {c.kind === "company?" && <div className="row"><input value={domains[c.host] ?? c.host} onChange={(e) => setDomains((x) => ({ ...x, [c.host]: e.target.value.trim().toLowerCase() }))} style={{ font: "inherit", padding: 5, border: "1px solid var(--ring)", borderRadius: 4 }} aria-label={"Domain for " + c.host} /><button className="btn" disabled={busy} onClick={() => findPeople(domains[c.host] ?? c.host)}>Find contacts</button></div>}
           {contacts[domains[c.host] ?? c.host] && (contacts[domains[c.host] ?? c.host].length ? <table><tbody>{contacts[domains[c.host] ?? c.host].map((p) => <tr key={p.email}><td>{p.name}</td><td>{p.position}</td><td>{p.email}</td><td>{p.confidence}% match</td></tr>)}</tbody></table> : <p><small>No matching senior-role contacts found.</small></p>)}
         </div>) : <p>No results.</p>)}
       </>}
